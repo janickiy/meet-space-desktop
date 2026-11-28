@@ -276,9 +276,14 @@ const { createProductFixture, DIRECT, GROUP, FOLDER, RECORDING } = require('./fi
         await visible('Допущен; членство активно');
         const actions = await execute(`(() => {
           const modal = document.querySelector('.meeting-reference-info');
-          return { title: modal.querySelector('h2').textContent, choices: [...modal.querySelectorAll('.meeting-info-actions > .button')].map(button => button.textContent.trim()) };
+          const headerButtons = [...modal.querySelectorAll('button')]
+            .filter(button => !button.closest('.meeting-info-content'))
+            .map(button => button.getAttribute('aria-label'));
+          return { title: modal.querySelector('h2').textContent, headerButtons,
+            choices: [...modal.querySelectorAll('.meeting-info-actions > .button')].map(button => button.textContent.trim()) };
         })()`);
-        assert.deepEqual(actions, {title:'О встрече', choices:['Подключиться к звонку','Пригласить по ссылке','Выйти из встречи','Добавить в папку','Записи и материалы','Завершить для всех']});
+        assert.deepEqual(actions, {title:'О встрече', headerButtons:['Закрыть окно'],
+          choices:['Подключиться к звонку','Пригласить по ссылке','Выйти из встречи','Добавить в папку','Записи и материалы','Завершить для всех']});
         await capture('meeting-info-active-'+theme);
         const previousRequests = fixture.requests.length;
         await execute(`(() => {

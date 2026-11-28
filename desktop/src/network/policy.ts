@@ -27,6 +27,7 @@ allow("POST", "/conference-invites/[A-Za-z0-9_-]{32}/(join|guest)");
 allow("GET", "/conversations");
 allow("POST", "/conversations/(direct|group)");
 allow("POST", `/conversations/${ID}/messages/forward`);
+allow("PUT DELETE", `/conversations/${ID}/pins/${ID}`);
 allow("GET PATCH DELETE", `/conversations/${ID}`);
 allow("GET", `/conversations/${ID}/(peer-presence|avatar/content)`);
 allow("GET POST", `/conversations/${ID}/members`);

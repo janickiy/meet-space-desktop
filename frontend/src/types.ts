@@ -444,6 +444,8 @@ export interface ChatMessage {
   attachments: ChatAttachment[];
   /** Personal bookmark, projected only into the acting member's REST reads. */
   important?: boolean;
+  /** Shared pin for a message in a direct or group conversation. */
+  pinned?: boolean;
   /** Серверная запись истории звонка; направление определяется текущим пользователем. */
   call?: DirectCallHistory;
 }

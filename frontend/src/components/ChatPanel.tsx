@@ -10,17 +10,21 @@ import {
   type InfiniteData,
 } from "@tanstack/react-query";
 import {
+  ArrowRight,
   ArrowUp,
   Check,
-  Forward,
-  ListChecks,
   CircleAlert,
+  CircleCheck,
+  Copy,
+  Forward,
   Clock3,
   Download,
   FileText,
   MessageCircle,
   Paperclip,
   Pencil,
+  Pin,
+  PinOff,
   Reply,
   Star,
   Trash2,
@@ -48,7 +52,7 @@ import { deleteChatMessages } from "../chatDeletion";
 import { ForwardMessagesDialog } from "./ForwardMessagesDialog";
 import { AttachmentUploader } from "./AttachmentUploader";
 import { EmojiPicker } from "./EmojiPicker";
-import { ItemActions, type ItemAction } from "./ItemActions";
+import { ChatMessageActions } from "./ChatMessageActions";
 import { Button, ErrorNotice, Modal } from "./ui";
 import { MessagingSkeleton } from "./MessagingSkeleton";
 import { CallHistoryMessage } from "./CallHistoryMessage";
@@ -460,6 +464,27 @@ export function MessageThread({
       }
     },
   });
+  const pin = useMutation({
+    mutationFn: (value: { messageId: string; pinned: boolean }) =>
+      api.setConversationPin(scopeId, value.messageId, value.pinned),
+    onSuccess: (_data, { messageId, pinned }) => {
+      const queryKey = [historyKey, scopeId, user?.id];
+      client.setQueriesData<InfiniteData<ChatPage>>(
+        { queryKey },
+        (current) =>
+          current && {
+            ...current,
+            pages: current.pages.map((page) => ({
+              ...page,
+              items: page.items.map((message) =>
+                message.id === messageId ? { ...message, pinned } : message,
+              ),
+            })),
+          },
+      );
+      void client.invalidateQueries({ queryKey });
+    },
+  });
   const bookmark = useMutation({
     mutationFn: (value: { messageId: string; important: boolean }) =>
       api.setConferenceChatImportant(scopeId, value.messageId, value.important),
@@ -470,6 +495,15 @@ export function MessageThread({
       });
     },
   });
+
+  async function copyMessage(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setSelectionNotice("Текст сообщения скопирован.");
+    } catch {
+      setSelectionNotice("Не удалось скопировать текст сообщения.");
+    }
+  }
 
   useEffect(() => {
     if (readOnly) {
@@ -966,7 +1000,7 @@ export function MessageThread({
             К последним сообщениям
           </Button>
         )}
-        <ErrorNotice error={bookmark.error} />
+        <ErrorNotice error={bookmark.error || pin.error} />
         {readOnly && (
           <p className="field-hint chat-readonly-note">
             {readOnlyReason ||
@@ -1057,16 +1091,29 @@ export function MessageThread({
                         toggleSelected(message.id);
                     }}
                     onContextMenu={(event) => {
-                      const menu =
+                      if (
+                        selecting ||
+                        (event.target as Element).closest(
+                          "a, button, input, textarea, select, [contenteditable=true]",
+                        )
+                      )
+                        return;
+                      const selection = document.getSelection();
+                      if (
+                        selection &&
+                        !selection.isCollapsed &&
+                        (event.currentTarget.contains(selection.anchorNode) ||
+                          event.currentTarget.contains(selection.focusNode))
+                      )
+                        return;
+                      const trigger =
                         event.currentTarget.querySelector<HTMLButtonElement>(
-                          ".chat-message-tools [aria-haspopup=menu]",
+                          ".chat-message-tools [aria-haspopup=dialog]",
                         );
-                      if (menu && !selecting) {
-                        event.preventDefault();
-                        menu.focus();
-                        if (menu.getAttribute("aria-expanded") !== "true")
-                          menu.click();
-                      }
+                      if (!trigger) return;
+                      event.preventDefault();
+                      trigger.focus({ preventScroll: true });
+                      trigger.click();
                     }}
                     data-testid={`chat-message-${message.id}`}
                     tabIndex={message.id === focused ? -1 : undefined}
@@ -1187,6 +1234,11 @@ export function MessageThread({
                               : "chat-message-meta"
                           }
                         >
+                          {personal && message.pinned && !message.deletedAt && (
+                            <span aria-label="Закреплено" title="Закреплено">
+                              <Pin size={13} aria-hidden="true" />
+                            </span>
+                          )}
                           {message.version > 1 &&
                             !message.deletedAt &&
                             !message.call && <span>изменено</span>}
@@ -1222,126 +1274,156 @@ export function MessageThread({
                         </span>
                       </label>
                     )}
-                    {!selecting &&
+                    {visible &&
+                      !selecting &&
                       !message.deletedAt &&
                       !message.call &&
-                      (!readOnly || mayBookmark || canForward) && (
+                      (!readOnly ||
+                        mayBookmark ||
+                        canForward ||
+                        !!message.text) && (
                         <div className="chat-message-tools">
-                          <ItemActions
-                            label={`Действия с сообщением: ${message.senderName}, ${chatTime(message.createdAt)}`}
-                            renderPreview={() => (
-                              <div
-                                className="chat-action-preview"
-                                aria-hidden="true"
-                              >
-                                <strong>{message.senderName}</strong>
-                                {message.text && <p>{message.text}</p>}
-                                {message.attachments.length > 0 && (
-                                  <span>
-                                    <Paperclip size={14} />
-                                    {message.attachments[0].filename}
-                                    {message.attachments.length > 1 &&
-                                      ` · ещё ${message.attachments.length - 1}`}
-                                  </span>
-                                )}
-                                <time dateTime={message.createdAt}>
-                                  {chatTime(message.createdAt)}
-                                </time>
-                              </div>
-                            )}
-                            actions={
-                              [
-                                ...(mayBookmark
-                                  ? [
-                                      {
-                                        label: message.important
-                                          ? "Убрать из важных"
-                                          : "В важные",
-                                        icon: (
-                                          <Star
-                                            size={16}
-                                            fill={
-                                              message.important
-                                                ? "currentColor"
-                                                : "none"
-                                            }
-                                          />
-                                        ),
-                                        pressed: !!message.important,
-                                        disabled: bookmark.isPending,
-                                        run: () =>
-                                          bookmark.mutate({
-                                            messageId: message.id,
-                                            important: !message.important,
-                                          }),
+                          <ChatMessageActions
+                            message={message}
+                            own={own}
+                            actions={[
+                              ...(!readOnly
+                                ? [
+                                    {
+                                      label: "Ответить",
+                                      icon: (
+                                        <Reply size={19} aria-hidden="true" />
+                                      ),
+                                      disabled: send.isPending,
+                                      returnFocus: () => composer.current,
+                                      run: () => setReply(message),
+                                    },
+                                  ]
+                                : []),
+                              ...(message.text
+                                ? [
+                                    {
+                                      label: "Копировать",
+                                      icon: (
+                                        <Copy size={19} aria-hidden="true" />
+                                      ),
+                                      run: () => void copyMessage(message.text),
+                                    },
+                                  ]
+                                : []),
+                              ...(canForward
+                                ? [
+                                    {
+                                      label: "Переслать",
+                                      icon: (
+                                        <ArrowRight
+                                          size={19}
+                                          aria-hidden="true"
+                                        />
+                                      ),
+                                      run: () => {
+                                        setSelectionNotice("");
+                                        setForwarding([message]);
                                       },
-                                    ]
-                                  : []),
-                                ...(!readOnly
-                                  ? [
-                                      {
-                                        label: "Ответить",
-                                        icon: <Reply size={16} />,
-                                        disabled: send.isPending,
-                                        run: () => {
-                                          setReply(message);
-                                          composer.current?.focus();
-                                        },
+                                    },
+                                  ]
+                                : []),
+                              ...(eligible
+                                ? [
+                                    {
+                                      label: "Выбрать",
+                                      icon: (
+                                        <CircleCheck
+                                          size={19}
+                                          aria-hidden="true"
+                                        />
+                                      ),
+                                      run: () => {
+                                        setSelectionNotice("");
+                                        setSelectedIds(new Set([message.id]));
                                       },
-                                    ]
-                                  : []),
-                                ...(canForward
-                                  ? [
-                                      {
-                                        label: "Переслать",
-                                        icon: <Forward size={16} />,
-                                        run: () => {
-                                          setSelectionNotice("");
-                                          setForwarding([message]);
-                                        },
+                                    },
+                                  ]
+                                : []),
+                              ...(personal && canForward && !readOnly
+                                ? [
+                                    {
+                                      label: message.pinned
+                                        ? "Открепить"
+                                        : "Закрепить",
+                                      icon: message.pinned ? (
+                                        <PinOff size={19} aria-hidden="true" />
+                                      ) : (
+                                        <Pin size={19} aria-hidden="true" />
+                                      ),
+                                      pressed: !!message.pinned,
+                                      disabled: pin.isPending,
+                                      run: () =>
+                                        pin.mutate({
+                                          messageId: message.id,
+                                          pinned: !message.pinned,
+                                        }),
+                                    },
+                                  ]
+                                : []),
+                              ...(mayBookmark
+                                ? [
+                                    {
+                                      label: message.important
+                                        ? "Убрать из важных"
+                                        : "В важные",
+                                      icon: (
+                                        <Star
+                                          size={19}
+                                          aria-hidden="true"
+                                          fill={
+                                            message.important
+                                              ? "currentColor"
+                                              : "none"
+                                          }
+                                        />
+                                      ),
+                                      pressed: !!message.important,
+                                      disabled: bookmark.isPending,
+                                      run: () =>
+                                        bookmark.mutate({
+                                          messageId: message.id,
+                                          important: !message.important,
+                                        }),
+                                    },
+                                  ]
+                                : []),
+                              ...(!readOnly && own && !message.forwardedFrom
+                                ? [
+                                    {
+                                      label: "Изменить",
+                                      icon: (
+                                        <Pencil size={19} aria-hidden="true" />
+                                      ),
+                                      run: () => {
+                                        setEditing(message);
+                                        setEditText(message.text);
+                                        edit.reset();
                                       },
-                                    ]
-                                  : []),
-                                ...(eligible
-                                  ? [
-                                      {
-                                        label: "Выбрать",
-                                        icon: <ListChecks size={16} />,
-                                        run: () => {
-                                          setSelectionNotice("");
-                                          setSelectedIds(new Set([message.id]));
-                                        },
+                                    },
+                                  ]
+                                : []),
+                              ...(canDelete(message)
+                                ? [
+                                    {
+                                      label: "Удалить",
+                                      icon: (
+                                        <Trash2 size={19} aria-hidden="true" />
+                                      ),
+                                      danger: true,
+                                      run: () => {
+                                        setDeleting(message);
+                                        remove.reset();
                                       },
-                                    ]
-                                  : []),
-                                ...(!readOnly && own && !message.forwardedFrom
-                                  ? [
-                                      {
-                                        label: "Изменить",
-                                        icon: <Pencil size={16} />,
-                                        run: () => {
-                                          setEditing(message);
-                                          setEditText(message.text);
-                                          edit.reset();
-                                        },
-                                      },
-                                    ]
-                                  : []),
-                                ...(!readOnly && (own || mayModerate)
-                                  ? [
-                                      {
-                                        label: "Удалить",
-                                        icon: <Trash2 size={16} />,
-                                        danger: true,
-                                        run: () => {
-                                          setDeleting(message);
-                                          remove.reset();
-                                        },
-                                      },
-                                    ]
-                                  : []),
-                              ] satisfies ItemAction[]
-                            }
+                                    },
+                                  ]
+                                : []),
+                            ]}
                           />
                         </div>
                       )}

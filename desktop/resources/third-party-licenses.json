@@ -3,8 +3,8 @@
   "applicationLicense": "UNLICENSED",
   "inventory": "actual installed production closure plus Vite injected helper and vendored QR generator; conservative installed peers included",
   "lockfiles": {
-    "frontend": "30b591fbd432fc1f00f42436aaf32f09ca93ddb8735c8a2703488ab9edb08e0d",
-    "desktop": "5cb58ee5f18f3c9634fe6101dc38ad25a4d6ab02a2c90f99e5cf5d595101b055"
+    "frontend": "4f5012f2e13c96c62e9e92c6f32275bf6111e34b81f1add4090db6b2c89df207",
+    "desktop": "a04fd28b5d3cf0557fada3dbe789799efff9e04156a125aff064cdceb76e086d"
   },
   "noticesSha256": "cadeb3c0ea77520db8876714e4e97d0e9d649100e941e7e742caac9baf482241",
   "separateNotices": [

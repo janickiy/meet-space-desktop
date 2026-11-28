@@ -18,7 +18,6 @@ import { useConferenceCommands } from "../hooks/conference/useConferenceCommands
 import { useMembership } from "../queries";
 import type { Conference, Participant } from "../types";
 import { inviteCode } from "../utils";
-import { ConferenceChatActions } from "./ConferenceChatActions";
 import { ConferenceInvitationDialog } from "./ConferenceInvitations";
 import { EditSchedule } from "./ConferenceModals";
 import { FolderPicker } from "./FolderPicker";
@@ -139,9 +138,6 @@ export function MeetingDetailsModal({
         onClose={onClose}
         returnFocus={returnFocus}
       >
-        <div className="meeting-info-chat-tools">
-          <ConferenceChatActions conference={conference} />
-        </div>
         <div className="meeting-info-content">
           <header className="meeting-info-header">
             {active ? (

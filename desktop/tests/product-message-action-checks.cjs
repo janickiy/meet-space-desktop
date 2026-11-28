@@ -52,6 +52,7 @@ module.exports = async function checkMessageActions({
   controls.forwardReplay = new Map();
   controls.forwardAttempts = [];
   controls.deleteAttempts = [];
+  controls.pinAttempts = [];
   const row = (id) => `[data-testid="chat-message-${id}"]`;
   const menu = async (item, action) => {
     await click(row(item.id) + " .item-actions > button");
@@ -72,6 +73,111 @@ module.exports = async function checkMessageActions({
       () => execute(`!!document.querySelector('${row(items[2].id)}')`),
       "Updated isolated message history is visible",
       22000,
+    );
+    const ownTrigger = row(items[0].id) + " .item-actions > button";
+    const dialog = ".chat-message-action-dialog[role=dialog]";
+    await execute(
+      `document.querySelector(${JSON.stringify(ownTrigger)}).focus()`,
+    );
+    await click(ownTrigger);
+    assert.ok(
+      await execute(
+        `Boolean(document.querySelector(${JSON.stringify(dialog)}))`,
+      ),
+      "A chat message opens the reference actions dialog",
+    );
+    const layout = await execute(`(() => {
+      const panel = document.querySelector(${JSON.stringify(dialog)});
+      const preview = panel.querySelector('.chat-action-preview[data-own=true]');
+      const list = panel.querySelector('.chat-action-list');
+      const bounds = panel.getBoundingClientRect();
+      const backdrop = document.querySelector('.chat-message-action-backdrop');
+      return {
+        modal: panel.getAttribute('aria-modal'),
+        title: panel.querySelector('h2').textContent.trim(),
+        width: bounds.width,
+        inside: bounds.left >= 15 && bounds.top >= 15 &&
+          bounds.right <= innerWidth - 15 && bounds.bottom <= innerHeight - 15,
+        blur: getComputedStyle(backdrop).backdropFilter,
+        reactionCount: panel.querySelectorAll('.chat-action-reactions button').length,
+        author: preview.querySelector('strong').textContent.trim(),
+        text: preview.querySelector('p').textContent.trim(),
+        time: preview.querySelector('time').hasAttribute('datetime'),
+        actions: Array.from(list.querySelectorAll('button'), button => button.textContent.trim()),
+        focusInside: panel.contains(document.activeElement)
+      };
+    })()`);
+    assert.equal(layout.modal, "true");
+    assert.equal(layout.title, "Действия с сообщением");
+    assert.equal(layout.width, 320);
+    assert.equal(layout.inside, true, "The dialog is clamped to the window");
+    assert.match(layout.blur, /blur\(5px\)/);
+    assert.equal(layout.reactionCount, 6);
+    assert.equal(layout.author, "Вы");
+    assert.equal(layout.text, items[0].text);
+    assert.equal(layout.time, true);
+    assert.deepEqual(layout.actions.slice(0, 4), [
+      "Ответить",
+      "Копировать",
+      "Переслать",
+      "Выбрать",
+    ]);
+    assert.deepEqual(layout.actions.slice(-3), [
+      "Закрепить",
+      "Изменить",
+      "Удалить",
+    ]);
+    assert.equal(layout.focusInside, true);
+    await screenshot("chat-message-actions-own");
+    await execute(
+      "document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))",
+    );
+    assert.equal(
+      await execute(`!document.querySelector(${JSON.stringify(dialog)}) &&
+        document.activeElement.matches(${JSON.stringify(ownTrigger)})`),
+      true,
+      "Escape closes the dialog and restores focus to the message action button",
+    );
+    await execute(`document.querySelector(${JSON.stringify(row(items[2].id) + " .chat-message-bubble")})
+      .dispatchEvent(new MouseEvent('contextmenu',{button:2,bubbles:true,cancelable:true}))`);
+    assert.deepEqual(
+      await execute(`(() => {
+        const panel = document.querySelector(${JSON.stringify(dialog)});
+        const preview = panel.querySelector('.chat-action-preview');
+        const labels = Array.from(panel.querySelectorAll('.chat-action-list button'), button => button.textContent.trim());
+        return [preview.querySelector('strong').textContent.trim(), preview.textContent.includes(${JSON.stringify(fixture.product.attachment.filename)}),
+          labels.includes('Изменить'), labels.includes('Удалить')];
+      })()`),
+      ["Product peer", true, false, false],
+      "Incoming messages keep the author and attachment with their allowed actions",
+    );
+    await screenshot("chat-message-actions-incoming");
+    await execute(
+      "document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))",
+    );
+    await menu(items[0], "Закрепить");
+    await until(
+      () => controls.actionThreads.get(DIRECT)[0].pinned === true,
+      "The server pins this message",
+    );
+    await until(
+      () =>
+        execute(
+          `Boolean(document.querySelector('${row(items[0].id)} [aria-label="Закреплено"]'))`,
+        ),
+      "The pinned message marker is visible",
+    );
+    await menu(items[0], "Открепить");
+    await until(
+      () => controls.actionThreads.get(DIRECT)[0].pinned === false,
+      "The server removes this pin",
+    );
+    assert.deepEqual(controls.pinAttempts, [
+      { method: "PUT", conversationId: DIRECT, messageId: items[0].id },
+      { method: "DELETE", conversationId: DIRECT, messageId: items[0].id },
+    ]);
+    checks.push(
+      "Chat message actions match the reference dialog, preserve focus and author permissions, and pin or unpin through the authenticated conversation API.",
     );
     await menu(items[2], "Выбрать");
     await click('[aria-label="Удалить выбранные сообщения"]');
@@ -328,5 +434,6 @@ module.exports = async function checkMessageActions({
     );
   } finally {
     delete controls.actionThreads;
+    delete controls.pinAttempts;
   }
 };

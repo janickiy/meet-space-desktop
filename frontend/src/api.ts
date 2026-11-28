@@ -1201,6 +1201,11 @@ export const api = {
       `/conferences/${encodeURIComponent(id)}/chat/materials?${new URLSearchParams({ kind, limit: "20", ...(before ? { before } : {}) })}`,
       { signal },
     ),
+  setConversationPin: (id: string, messageId: string, pinned: boolean) =>
+    request<{ status: string }>(
+      `/conversations/${encodeURIComponent(id)}/pins/${encodeURIComponent(messageId)}`,
+      { method: pinned ? "PUT" : "DELETE" },
+    ),
   conferenceChatPins: (id: string, before?: string, signal?: AbortSignal) =>
     request<CursorItems<ChatMessage>>(
       `/conferences/${encodeURIComponent(id)}/chat/pins?${new URLSearchParams({ limit: "20", ...(before ? { before } : {}) })}`,

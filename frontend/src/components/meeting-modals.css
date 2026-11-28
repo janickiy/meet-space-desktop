@@ -136,7 +136,7 @@
 .modal.meeting-reference-info > h2 {
   flex: none;
   margin: 0;
-  padding: 17px calc(var(--meeting-info-padding) + 76px) 17px
+  padding: 17px calc(var(--meeting-info-padding) + 44px) 17px
     var(--meeting-info-padding);
   border-bottom: 1px solid var(--border);
   font-size: calc(20px * var(--text-scale));
@@ -144,19 +144,11 @@
   overflow-wrap: anywhere;
 }
 
-.modal.meeting-reference-info > .modal-close,
-.meeting-info-chat-tools {
+.modal.meeting-reference-info > .modal-close {
   position: absolute;
   z-index: 1;
   top: 12px;
-}
-
-.modal.meeting-reference-info > .modal-close {
   right: 14px;
-}
-
-.meeting-info-chat-tools {
-  right: 51px;
 }
 
 .meeting-info-content {

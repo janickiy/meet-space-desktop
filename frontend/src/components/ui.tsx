@@ -245,6 +245,7 @@ export function Modal({
   onClose,
   wide = false,
   className = "",
+  backdropClassName,
   returnFocus,
   style,
 }: {
@@ -258,6 +259,7 @@ export function Modal({
    */ () => void;
   wide?: boolean;
   className?: string;
+  backdropClassName?: string;
   returnFocus?: () => HTMLElement | null;
   style?: CSSProperties;
 }) {
@@ -367,7 +369,11 @@ export function Modal({
   );
   return createPortal(
     <div
-      className="modal-backdrop"
+      className={
+        backdropClassName
+          ? `modal-backdrop ${backdropClassName}`
+          : "modal-backdrop"
+      }
       onMouseDown={
         /**
          * onMouseDown обрабатывает соответствующее событие интерфейса и изменяет состояние текущего действия.

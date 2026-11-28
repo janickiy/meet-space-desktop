@@ -64,6 +64,15 @@ test("forwarding is allowed only to a target conversation through its POST route
   assert.throws(() => validateApiPath("POST", `/api/v1/conferences/${USER}/messages/forward`));
 });
 
+test("personal chat pin and unpin are scoped to one conversation message", () => {
+  const pin = `/api/v1/conversations/${USER}/pins/${OTHER}`;
+  assert.equal(validateApiPath("PUT", pin), pin);
+  assert.equal(validateApiPath("DELETE", pin), pin);
+  assert.throws(() => validateApiPath("POST", pin));
+  assert.throws(() => validateApiPath("DELETE", `/api/v1/conversations/${USER}/pins`));
+  assert.throws(() => validateApiPath("PUT", `/api/v1/conversations/${USER}/pins/missing-id`));
+});
+
 test("recording deletion is authenticated and scoped to one recording", async t => {
   const route = `/conferences/${USER}/recordings/${OTHER}`;
   assert.equal(validateApiPath("DELETE", "/api/v1" + route), "/api/v1" + route);

@@ -132,6 +132,15 @@ async function createProductFixture(certificates, { notificationHeartbeatMs = 0 
     }
     // Dedicated message-action scenarios opt in to this mutable DTO history.
     if (controls.actionThreads) {
+      const pin = /^\/conversations\/([^/]+)\/pins\/([^/]+)$/.exec(route);
+      if (pin && ["PUT", "DELETE"].includes(request.method)) {
+        const [, conversationId, messageId] = pin;
+        const item = controls.actionThreads.get(conversationId)?.find(message => message.id === messageId && !message.deletedAt);
+        if (!item) return reply({ status: "failed" }, 404);
+        controls.pinAttempts.push({method: request.method, conversationId, messageId});
+        item.pinned = request.method === "PUT";
+        return reply({ status: "success" });
+      }
       const [, targetId, operation] = /^\/conversations\/([^/]+)\/messages(?:\/([^/]+))?$/.exec(route) || [];
       const history = controls.actionThreads.get(targetId);
       if (history && !operation && request.method === "GET") return reply({items: history, nextCursor:null, unreadCount:0});
