@@ -931,7 +931,6 @@
   flex: none;
   align-self: stretch;
   align-items: flex-start;
-  gap: 9px;
   margin: 0 0 16px;
   padding: 0;
   border: 0;
@@ -942,7 +941,6 @@
   .meeting-thread.chat-panel
   .chat-message-own {
   justify-content: flex-end;
-  padding-left: 24px;
 }
 .call-reference-room
   .conference-stage-rail
@@ -1072,48 +1070,6 @@
   .chat-message-own
   .chat-message-meta {
   color: #adbea7;
-}
-.call-reference-room
-  .conference-stage-rail
-  .meeting-thread.chat-panel
-  .chat-message-tools {
-  position: absolute;
-  right: -13px;
-  top: 0;
-  margin: 0;
-  opacity: 0;
-}
-.call-reference-room
-  .conference-stage-rail
-  .meeting-thread.chat-panel
-  .chat-message-own
-  .chat-message-tools {
-  right: auto;
-  left: 0;
-}
-.call-reference-room
-  .conference-stage-rail
-  .meeting-thread.chat-panel
-  .chat-message:hover
-  .chat-message-tools,
-.call-reference-room
-  .conference-stage-rail
-  .meeting-thread.chat-panel
-  .chat-message:focus-within
-  .chat-message-tools {
-  opacity: 1;
-}
-.call-reference-room
-  .conference-stage-rail
-  .meeting-thread.chat-panel
-  .chat-message-tools
-  .icon-button {
-  width: 23px;
-  min-width: 23px;
-  min-height: 25px;
-  height: 25px;
-  padding: 3px;
-  background: var(--surface);
 }
 .call-reference-room
   .conference-stage-rail

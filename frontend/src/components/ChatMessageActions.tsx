@@ -1,5 +1,11 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Check, MoreHorizontal, Paperclip } from "lucide-react";
+import cryingFace from "../assets/chat-reactions/crying-face.png";
+import foldedHands from "../assets/chat-reactions/folded-hands.png";
+import openMouth from "../assets/chat-reactions/open-mouth.png";
+import redHeart from "../assets/chat-reactions/red-heart.png";
+import tearsOfJoy from "../assets/chat-reactions/tears-of-joy.png";
+import thumbsUp from "../assets/chat-reactions/thumbs-up.png";
 import { chatTime } from "../chatPresentation";
 import type { ChatMessage } from "../types";
 import type { ItemAction } from "./ItemActions";
@@ -7,12 +13,12 @@ import { Modal } from "./ui";
 import "./chat-message-actions.css";
 
 const reactions = [
-  ["👍", "Нравится"],
-  ["❤️", "Любовь"],
-  ["😂", "Смешно"],
-  ["😮", "Удивление"],
-  ["😢", "Грусть"],
-  ["🙏", "Спасибо"],
+  [thumbsUp, "Нравится"],
+  [redHeart, "Любовь"],
+  [tearsOfJoy, "Смешно"],
+  [openMouth, "Удивление"],
+  [cryingFace, "Грусть"],
+  [foldedHands, "Спасибо"],
 ] as const;
 
 export type ChatMessageAction = ItemAction & {
@@ -132,9 +138,9 @@ export function ChatMessageActions({
             aria-label="Быстрые реакции пока недоступны"
             title="Быстрые реакции пока недоступны"
           >
-            {reactions.map(([emoji, label]) => (
+            {reactions.map(([image, label]) => (
               <button key={label} type="button" disabled aria-label={label}>
-                {emoji}
+                <img src={image} width={25} height={25} alt="" />
               </button>
             ))}
           </div>

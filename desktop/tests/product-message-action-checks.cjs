@@ -86,12 +86,17 @@ module.exports = async function checkMessageActions({
       ),
       "A chat message opens the reference actions dialog",
     );
+    await execute(
+      "Promise.all(Array.from(document.querySelectorAll('.chat-action-reactions img'), image => image.decode()))",
+    );
     const layout = await execute(`(() => {
       const panel = document.querySelector(${JSON.stringify(dialog)});
       const preview = panel.querySelector('.chat-action-preview[data-own=true]');
       const list = panel.querySelector('.chat-action-list');
       const bounds = panel.getBoundingClientRect();
       const backdrop = document.querySelector('.chat-message-action-backdrop');
+      const surface = getComputedStyle(panel);
+      const reactionButtons = Array.from(panel.querySelectorAll('.chat-action-reactions button'));
       return {
         modal: panel.getAttribute('aria-modal'),
         title: panel.querySelector('h2').textContent.trim(),
@@ -99,7 +104,15 @@ module.exports = async function checkMessageActions({
         inside: bounds.left >= 15 && bounds.top >= 15 &&
           bounds.right <= innerWidth - 15 && bounds.bottom <= innerHeight - 15,
         blur: getComputedStyle(backdrop).backdropFilter,
-        reactionCount: panel.querySelectorAll('.chat-action-reactions button').length,
+        background: surface.backgroundColor,
+        backgroundImage: surface.backgroundImage,
+        shadow: surface.boxShadow,
+        reactionCount: reactionButtons.length,
+        reactionOpacity: reactionButtons.map(button => getComputedStyle(button).opacity),
+        reactionArtwork: reactionButtons.map(button => {
+          const image = button.querySelector('img');
+          return !!image && image.complete && image.naturalWidth > 0;
+        }),
         author: preview.querySelector('strong').textContent.trim(),
         text: preview.querySelector('p').textContent.trim(),
         time: preview.querySelector('time').hasAttribute('datetime'),
@@ -112,7 +125,16 @@ module.exports = async function checkMessageActions({
     assert.equal(layout.width, 320);
     assert.equal(layout.inside, true, "The dialog is clamped to the window");
     assert.match(layout.blur, /blur\(5px\)/);
+    assert.equal(layout.background, "rgba(0, 0, 0, 0)");
+    assert.equal(layout.backgroundImage, "none");
+    assert.equal(layout.shadow, "none");
     assert.equal(layout.reactionCount, 6);
+    assert.deepEqual(layout.reactionOpacity, Array(6).fill("1"));
+    assert.deepEqual(
+      layout.reactionArtwork,
+      Array(6).fill(true),
+      "Every reaction uses loaded artwork",
+    );
     assert.equal(layout.author, "Вы");
     assert.equal(layout.text, items[0].text);
     assert.equal(layout.time, true);
@@ -137,6 +159,29 @@ module.exports = async function checkMessageActions({
         document.activeElement.matches(${JSON.stringify(ownTrigger)})`),
       true,
       "Escape closes the dialog and restores focus to the message action button",
+    );
+    const sideActions = await execute(`(() => {
+      const measure = selector => {
+        const row = document.querySelector(selector);
+        const bubble = row.querySelector('.chat-message-bubble').getBoundingClientRect();
+        const button = row.querySelector('.item-actions > button').getBoundingClientRect();
+        const log = row.closest('.chat-messages').getBoundingClientRect();
+        return {
+          aligned: Math.abs(button.top - bubble.top) < 8,
+          left: button.right <= bubble.left + 1,
+          right: button.left >= bubble.right - 1,
+          inLog: button.left >= log.left - 1 && button.right <= log.right + 1
+        };
+      };
+      return [measure(${JSON.stringify(row(items[0].id))}), measure(${JSON.stringify(row(items[2].id))})];
+    })()`);
+    assert.deepEqual(
+      sideActions,
+      [
+        { aligned: true, left: true, right: false, inLog: true },
+        { aligned: true, left: false, right: true, inLog: true },
+      ],
+      "Message actions sit beside the top of their bubble",
     );
     await execute(`document.querySelector(${JSON.stringify(row(items[2].id) + " .chat-message-bubble")})
       .dispatchEvent(new MouseEvent('contextmenu',{button:2,bubbles:true,cancelable:true}))`);

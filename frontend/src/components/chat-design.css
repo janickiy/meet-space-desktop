@@ -6,6 +6,9 @@
 .chat-panel .chat-message-own {
   padding-inline-start: 18px;
 }
+.chat-panel .chat-messages > .chat-message:has(> .chat-message-tools) {
+  column-gap: 4px;
+}
 .chat-panel .chat-message-avatar {
   width: 40px;
   height: 40px;
@@ -27,15 +30,46 @@
   line-height: 1.55;
 }
 .chat-message-tools {
-  flex-shrink: 0;
-  margin-top: -6px;
+  --message-action-size: 36px;
+  flex: 0 0 var(--message-action-size);
+  align-self: start;
+  margin-block-start: 4px;
+}
+.chat-message-own > .chat-message-tools {
+  order: -1;
+}
+.chat-message-own > .chat-message-avatar {
+  order: -2;
 }
 .chat-message-tools > .item-actions > .icon-button {
-  background: transparent;
+  background: var(--surface);
   color: var(--muted);
-  width: 44px;
-  min-width: 44px;
-  min-height: 44px;
+  width: var(--message-action-size);
+  min-width: var(--message-action-size);
+  height: var(--message-action-size);
+  min-height: var(--message-action-size);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+}
+.chat-message-tools > .item-actions > .icon-button > svg {
+  width: 18px;
+  height: 18px;
+}
+.chat-message-tools > .item-actions > .icon-button:is(:hover, :focus-visible) {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+@media (hover: hover) and (pointer: fine) {
+  .chat-message-tools {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .chat-message:is(:hover, :focus-within) > .chat-message-tools,
+  .chat-message-tools:has(.icon-button[aria-expanded="true"]) {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 .chat-panel .chat-day-label {
   padding: 0 20px;
@@ -141,9 +175,8 @@
 .conference-stage-rail .chat-panel .chat-message-own {
   padding-inline-start: calc(var(--room-panel-gutter, 16px) - 2px);
 }
-.conference-stage-rail .chat-message-tools > .item-actions > .icon-button {
-  width: 32px;
-  min-width: 32px;
+.conference-stage-rail .chat-message-tools {
+  --message-action-size: 32px;
 }
 /* У панели встречи уже есть заголовок и вкладки; редактор здесь однострочный. */
 .conference-room-page .conference-stage-rail .chat-panel-heading {
@@ -225,9 +258,8 @@
     width: 32px;
     height: 32px;
   }
-  .chat-message-tools > .item-actions > .icon-button {
-    width: 32px;
-    min-width: 32px;
+  .chat-message-tools {
+    --message-action-size: 32px;
   }
   .chat-compose-keyhint {
     display: none;

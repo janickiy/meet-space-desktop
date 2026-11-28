@@ -75,6 +75,16 @@ export async function generateNotices() {
     scopes: ['vendored offline renderer QR generator'],
     licenses: [{ filename: qrLicenseFilename, sha256: sha256(qrLicense), text: qrLicense }],
   });
+  const emojiLicenseFilename = 'frontend/src/assets/chat-reactions/LICENSE';
+  const emojiLicense = await readFile(path.join(frontend, 'src/assets/chat-reactions/LICENSE'), 'utf8');
+  if (!emojiLicense.trim()) throw new Error('Empty license for vendored Fluent UI Emoji');
+  components.push({
+    name: 'microsoft-fluentui-emoji',
+    version: 'git-1ffb34c752ecf5d402f04cfb4b392c77f57c54bc',
+    license: 'MIT',
+    scopes: ['vendored chat reaction artwork'],
+    licenses: [{ filename: emojiLicenseFilename, sha256: sha256(emojiLicense), text: emojiLicense }],
+  });
   components.sort((a, b) => `${a.name}@${a.version}`.localeCompare(`${b.name}@${b.version}`, 'en'));
   const header = 'MEETSPACE — THIRD-PARTY NOTICES\n\n' +
     'This file reproduces licenses from the installed, lockfile-pinned dependencies and vendored components.\n' +
@@ -84,7 +94,7 @@ export async function generateNotices() {
     'Electron and Chromium notices are shipped separately as LICENSE.electron.txt and LICENSES.chromium.html.\n\n';
   const text = header + components.map(item => `${'='.repeat(72)}\n${item.name}@${item.version} (${item.license})\n${item.scopes.join('; ')}\n\n` +
     item.licenses.map(license => `--- ${license.filename} ---\n${license.text.trimEnd()}\n`).join('\n')).join('\n');
-  const manifest = { schemaVersion: 1, applicationLicense: 'UNLICENSED', inventory: 'actual installed production closure plus Vite injected helper and vendored QR generator; conservative installed peers included',
+  const manifest = { schemaVersion: 1, applicationLicense: 'UNLICENSED', inventory: 'actual installed production closure plus Vite injected helper, vendored QR generator, and chat reaction artwork; conservative installed peers included',
     lockfiles: { frontend: sha256(await readFile(path.join(frontend, 'package-lock.json'))), desktop: sha256(await readFile(path.join(desktop, 'package-lock.json'))) },
     noticesSha256: sha256(text), separateNotices: ['LICENSE.electron.txt', 'LICENSES.chromium.html'],
     components: components.map(item => ({ ...item, licenses: item.licenses.map(({ text: _text, ...license }) => license) })) };

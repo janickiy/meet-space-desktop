@@ -32,14 +32,13 @@
   background: var(--canvas);
 }
 .personal-thread.chat-panel .chat-message {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  display: flex;
   align-items: start;
   justify-content: start;
   position: relative;
   align-self: start;
   width: fit-content;
-  max-width: min(88%, calc(100% - 36px));
+  max-width: 88%;
   padding: 0;
   margin: 0;
   gap: 0 10px;
@@ -48,14 +47,12 @@
 }
 .personal-thread.chat-panel .chat-message-own {
   align-self: end;
-  grid-template-columns: minmax(0, 1fr);
 }
 .personal-thread.chat-panel .chat-message-own > .chat-message-avatar,
 .personal-thread .chat-message-own header {
   display: none;
 }
 .personal-thread.chat-panel .chat-message-avatar {
-  grid-row: 1;
   margin-top: 3px;
   width: 30px;
   height: 30px;
@@ -64,8 +61,13 @@
   background: var(--primary-soft);
   color: var(--primary);
 }
+.personal-thread.chat-panel
+  .chat-message:has(> .chat-message-tools)
+  > .chat-message-avatar {
+  margin-inline-end: 6px;
+}
 .personal-thread.chat-panel .chat-message-content {
-  flex: none;
+  flex: 0 1 auto;
   min-width: 0;
 }
 .personal-thread.chat-panel .chat-message-bubble {
@@ -91,35 +93,6 @@
 .personal-thread.chat-panel .chat-text {
   font-size: var(--text-base);
   line-height: 1.65;
-}
-.personal-thread.chat-panel .chat-message-tools {
-  grid-column: 2;
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  min-width: 0;
-  height: 27px;
-  margin: 0;
-}
-.personal-thread.chat-panel .chat-message-own .chat-message-tools {
-  grid-column: 1;
-}
-.personal-thread.chat-panel .chat-message-tools > .item-actions > .icon-button {
-  display: grid;
-  place-items: center;
-  padding: 0;
-  min-width: 30px;
-  width: 30px;
-  height: 27px;
-  min-height: 27px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--muted);
-}
-.personal-thread.chat-panel .chat-message-tools svg {
-  width: 18px;
-  height: 18px;
 }
 .personal-thread .chat-day-label {
   justify-content: center;
@@ -314,6 +287,10 @@
 .chat-panel.chat-selecting .chat-message[data-selected="true"] {
   border-color: color-mix(in srgb, var(--primary) 24%, var(--border));
   background: color-mix(in srgb, var(--primary-soft) 70%, transparent);
+}
+.chat-panel.chat-selecting .chat-message-avatar {
+  grid-row: 1;
+  grid-column: 1;
 }
 .chat-panel.chat-selecting .chat-message .chat-message-content {
   grid-column: 2;
