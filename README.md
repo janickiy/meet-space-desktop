@@ -1,8 +1,10 @@
 # MeetSpace Desktop
 
-MeetSpace для **Windows и Linux** на Electron, React и TypeScript. Приложение подключается к HTTPS-серверу MeetSpace и поддерживает аккаунты, встречи, видеозвонки, демонстрацию экрана, чаты, группы, папки, записи и системную интеграцию.
+MeetSpace для **Windows, Linux и macOS** на Electron, React и TypeScript. Приложение подключается к HTTPS-серверу MeetSpace и поддерживает аккаунты, встречи, видеозвонки, демонстрацию экрана, чаты, группы, папки, записи и системную интеграцию.
 
 Репозиторий содержит клиент: `desktop/` — Electron, безопасность, установщики и проверки; `frontend/` — общий React-интерфейс; `docs/desktop/` — архитектура и результаты приёмки. Сервер разрабатывается отдельно в [janickiy/meet-space](https://github.com/janickiy/meet-space).
+
+[Скачать MeetSpace Desktop 0.5.9](https://github.com/janickiy/meet-space-desktop/releases/tag/0.5.9) · [Установочные пакеты](source/README.md)
 
 ## Запуск и сборка
 

@@ -1,5 +1,17 @@
 # Дистрибутивы MeetSpace Desktop
 
+## Windows, Linux и macOS 0.5.9
+
+Тестовые сборки с новыми иконками и обновлённым мастером установки сервера по SSH. Установщики Windows без Authenticode. Пакеты macOS с подписью ad hoc, без нотариализации Apple. [Страница выпуска](https://github.com/janickiy/meet-space-desktop/releases/tag/0.5.9) · [Контрольные суммы](releases/0.5.9/SHA256SUMS).
+
+| Пакет | x64 | ARM64 |
+|---|---|---|
+| Windows — EXE | [x64](https://github.com/janickiy/meet-space-desktop/releases/download/0.5.9/MeetSpace-0.5.9-win-x64-test-setup.exe) | [ARM64](https://github.com/janickiy/meet-space-desktop/releases/download/0.5.9/MeetSpace-0.5.9-win-arm64-test-setup.exe) |
+| Ubuntu/Debian — DEB | [x64](https://github.com/janickiy/meet-space-desktop/releases/download/0.5.9/MeetSpace-0.5.9-linux-amd64-test.deb) | [ARM64](https://github.com/janickiy/meet-space-desktop/releases/download/0.5.9/MeetSpace-0.5.9-linux-arm64-test.deb) |
+| Fedora — RPM | [x64](https://github.com/janickiy/meet-space-desktop/releases/download/0.5.9/MeetSpace-0.5.9-linux-x86_64-test.rpm) | [ARM64](https://github.com/janickiy/meet-space-desktop/releases/download/0.5.9/MeetSpace-0.5.9-linux-aarch64-test.rpm) |
+| Linux — AppImage | [x64](https://github.com/janickiy/meet-space-desktop/releases/download/0.5.9/MeetSpace-0.5.9-linux-x86_64-test.AppImage) | [ARM64](https://github.com/janickiy/meet-space-desktop/releases/download/0.5.9/MeetSpace-0.5.9-linux-arm64-test.AppImage) |
+| macOS — DMG | [x64](https://github.com/janickiy/meet-space-desktop/releases/download/0.5.9/MeetSpace-0.5.9-darwin-x64-test.dmg) | [ARM64](https://github.com/janickiy/meet-space-desktop/releases/download/0.5.9/MeetSpace-0.5.9-darwin-arm64-test.dmg) |
+
 ## Windows и Linux 0.5.6
 
 Тестовые сборки без цифровой подписи. [Изменения в 0.5.6](../docs/releases/0.5.6.md) · [Контрольные суммы](releases/0.5.6/SHA256SUMS).
