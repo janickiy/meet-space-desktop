@@ -20,6 +20,7 @@ function supportedKey(key: KeyObject): boolean {
 /** Local structural validation only; the remote installer also checks system trust.
  * The private key is never included in the returned public plan or its hash. */
 export function validateTlsCertificate(raw: unknown, domain: string, expectedSha256?: string): ValidatedTlsCertificate {
+  let domainMismatch = false;
   try {
     requireValue(raw && typeof raw === "object" && !Array.isArray(raw));
     const value = raw as Record<string, unknown>;
@@ -43,7 +44,9 @@ export function validateTlsCertificate(raw: unknown, domain: string, expectedSha
       requireValue(supportedKey(cert.publicKey));
     }
     const leaf = certificates[0];
-    requireValue(!leaf.ca && leaf.checkHost(domain, { subject: "never", wildcards: true, partialWildcards: false, multiLabelWildcards: false }));
+    requireValue(!leaf.ca);
+    domainMismatch = !leaf.checkHost(domain, { subject: "never", wildcards: true, partialWildcards: false, multiLabelWildcards: false });
+    requireValue(!domainMismatch);
     const key = createPrivateKey({ key: privateKey, format: "pem" });
     requireValue(supportedKey(key) && leaf.checkPrivateKey(key));
     for (let index = 1; index < certificates.length; index++) {
@@ -54,6 +57,7 @@ export function validateTlsCertificate(raw: unknown, domain: string, expectedSha
     if (expectedSha256 !== undefined) requireValue(/^[a-f0-9]{64}$/.test(expectedSha256) && certificateSha256 === expectedSha256);
     return { fullchain, privateKey, certificateSha256 };
   } catch {
-    throw new SshError("TLS_CERTIFICATE_INVALID", MESSAGE);
+    throw new SshError("TLS_CERTIFICATE_INVALID", domainMismatch
+      ? "Сертификат не подходит для указанного домена MeetSpace." : MESSAGE);
   }
 }

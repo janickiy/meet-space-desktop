@@ -12,7 +12,7 @@ const privateKey = '-----BEGIN PRIVATE KEY-----\nUI-KEY-FIXTURE\n-----END PRIVAT
 const initial = () => ({ busy: false, phase: 'preflight', hasCredentials: true,
   endpoint: { host: 'vps.example.com', port: 22, user: 'root' },
   identity: { fingerprint: 'SHA256:' + 'F'.repeat(43), algorithm: 'ssh-ed25519', changed: false, trusted: true },
-  preflight: { domain: 'meet.example.com', publicIpv4: '8.8.8.8', checkedAt: new Date().toISOString(), ready: true, checks: [] } });
+  preflight: { domain: 'meet.example.com', tlsMode: 'letsencrypt', publicIpv4: '8.8.8.8', checkedAt: new Date().toISOString(), ready: true, checks: [] } });
 (async () => {
   const checks = [], screenshots = [], layouts = [], calls = [];
   let window, state = initial();
@@ -31,6 +31,7 @@ const initial = () => ({ busy: false, phase: 'preflight', hasCredentials: true,
         assert.deepEqual(input.tlsCertificate, { fullchain, privateKey });
         assert.equal(input.options.fullchain, undefined); assert.equal(input.options.privateKey, undefined);
         state.plan = { hash: 'a'.repeat(64), version: 'v0.4.0', commit: 'b'.repeat(40),
+          httpsPort: 443, publicOrigin: 'https://meet.example.com',
           options: { ...input.options, publicIpv4: '8.8.8.8', certificateSha256: 'c'.repeat(64) },
           architecture: 'arm64', installDocker: false, expiresAt: Math.floor(Date.now() / 1000) + 900,
           sourceSha256: 'd'.repeat(64), installDockerPluginsOnly: false, missingDockerPlugins: [], actions: [], imageMode: 'images' };
@@ -39,7 +40,7 @@ const initial = () => ({ busy: false, phase: 'preflight', hasCredentials: true,
         assert.equal(input.confirmedPlanHash, state.plan.hash);
         assert.equal(input.acceptAcmeTerms, false, 'Custom certificate never implies accepting ACME terms');
         assert.deepEqual(input.tlsCertificate, { fullchain, privateKey });
-        state.ticket = { jobId: '592ec96c-2562-4509-95ef-fbe145f2e22f', domain: state.plan.options.domain, ...state.endpoint, planHash: state.plan.hash };
+        state.ticket = { jobId: '592ec96c-2562-4509-95ef-fbe145f2e22f', domain: state.plan.options.domain, publicOrigin: state.plan.publicOrigin, ...state.endpoint, planHash: state.plan.hash };
         state.phase = 'completed'; state.hasCredentials = false;
         state.status = { jobId: state.ticket.jobId, state: 'completed', phase: 'readiness',
           completedPhases: ['docker','source','images','configuration','dependencies','backup','migrations','https','services','readiness'], events: [], terminal: true };
@@ -69,6 +70,7 @@ const initial = () => ({ busy: false, phase: 'preflight', hasCredentials: true,
     await click('input[name="desktop-ssh-tls-mode"][value="custom"]');
     assert.equal(await execute(`!!document.getElementById('desktop-ssh-acme-email')`), false);
     assert.equal((await execute('document.body.innerText')).includes('Для сертификата HTTPS нужны доступные порты 80 и 443.'), false);
+    await visible('нужны свободные порты TCP 80 и 443');
     assert.equal(await disabled('Подготовить план установки'), true);
     await chooseFile('privateKey', 'X'.repeat(16 * 1024 + 1), 'oversize.key'); await visible('Выберите приватный PEM-ключ размером до 16 КБ.');
     assert.equal(await disabled('Подготовить план установки'), true);

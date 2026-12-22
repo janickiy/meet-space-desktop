@@ -18,10 +18,6 @@ export async function desktopRequest(
   signal?.throwIfAborted();
   if (request.file && request.file.size > MAX_UPLOAD_BYTES)
     throw new Error("upload_too_large");
-  const bytes = request.file
-    ? new Uint8Array(await request.file.arrayBuffer())
-    : undefined;
-  signal?.throwIfAborted();
   const bridge = desktopBridge();
   const id = crypto.randomUUID();
   const { file: _file, body: json, ...input } = request;
@@ -30,17 +26,45 @@ export async function desktopRequest(
   const jsonBody =
     json === undefined ? undefined : JSON.parse(JSON.stringify(json));
   let aborted = false;
+  let dispatched = false;
+  let reader: FileReader | undefined;
   let rejectAbort: (error: Error) => void = () => {};
   const abortedPromise = new Promise<never>((_resolve, reject) => {
     rejectAbort = reject;
   });
   const abort = () => {
     aborted = true;
-    void bridge.abortRequest(id).catch(() => {});
     rejectAbort(abortError());
+    if (dispatched) void bridge.abortRequest(id).catch(() => {});
+    else reader?.abort();
   };
-  const unsubscribe = onProgress
-    ? bridge.onTransportEvent((event) => {
+  let unsubscribe: (() => void) | undefined;
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    let bytes: Uint8Array | undefined;
+    if (request.file) {
+      const file = request.file;
+      // FileReader can stop the underlying disk read. Runtimes without it can
+      // still reject promptly and discard a late arrayBuffer result.
+      const reading =
+        signal && typeof FileReader !== "undefined"
+          ? new Promise<ArrayBuffer>((resolve, reject) => {
+              const source = new FileReader();
+              reader = source;
+              source.onload = () => resolve(source.result as ArrayBuffer);
+              source.onerror = () =>
+                reject(source.error ?? new Error("file_read_error"));
+              source.onabort = () => reject(abortError());
+              source.readAsArrayBuffer(file);
+            })
+          : file.arrayBuffer();
+      const buffer = await Promise.race([reading, abortedPromise]);
+      reader = undefined;
+      signal?.throwIfAborted();
+      bytes = new Uint8Array(buffer);
+    }
+    if (onProgress)
+      unsubscribe = bridge.onTransportEvent((event) => {
         if (
           event.kind === "progress" &&
           event.id === id &&
@@ -48,10 +72,8 @@ export async function desktopRequest(
           Number.isFinite(event.percent)
         )
           onProgress(Math.min(100, Math.max(0, event.percent)));
-      })
-    : () => {};
-  signal?.addEventListener("abort", abort, { once: true });
-  try {
+      });
+    dispatched = true;
     const response = await Promise.race([
       bridge.http({ ...input, id, bytes, body: jsonBody }),
       abortedPromise,
@@ -63,16 +85,22 @@ export async function desktopRequest(
       response.status > 599
     )
       throw new Error("invalid_response");
-    const body =
-      response.body instanceof Uint8Array
-        ? new Uint8Array(response.body)
-        : JSON.stringify(response.body ?? null);
-    if (
-      (typeof body === "string"
-        ? new TextEncoder().encode(body).length
-        : body.byteLength) > MAX_RESPONSE_BYTES
-    )
-      throw new Error("response_too_large");
+    let body: string | Uint8Array<ArrayBuffer>;
+    if (response.body instanceof Uint8Array) {
+      const { buffer, byteOffset, byteLength } = response.body;
+      if (byteLength > MAX_RESPONSE_BYTES)
+        throw new Error("response_too_large");
+      // Response snapshots the view, including its offset and length. Only
+      // shared buffers require an intermediate, ordinary ArrayBuffer.
+      body =
+        buffer instanceof ArrayBuffer
+          ? new Uint8Array(buffer, byteOffset, byteLength)
+          : new Uint8Array(response.body);
+    } else {
+      body = JSON.stringify(response.body ?? null);
+      if (new TextEncoder().encode(body).length > MAX_RESPONSE_BYTES)
+        throw new Error("response_too_large");
+    }
     return new Response(
       [204, 205, 304].includes(response.status) ? null : body,
       {
@@ -82,7 +110,7 @@ export async function desktopRequest(
     );
   } finally {
     signal?.removeEventListener("abort", abort);
-    unsubscribe();
+    unsubscribe?.();
   }
 }
 
@@ -252,7 +280,16 @@ export class DesktopSocket extends EventTarget implements RealtimeSocket {
       }
       void this.bridge
         .openSocket({ ...input, id: this.id })
-        .catch(() => this.fail());
+        .catch((error: unknown) => {
+          if (
+            error &&
+            typeof error === "object" &&
+            "code" in error &&
+            error.code === "authentication_required"
+          )
+            this.finish(1008, "authentication_required");
+          else this.fail();
+        });
     });
   }
   send(data: string): void {
@@ -277,11 +314,17 @@ export class DesktopSocket extends EventTarget implements RealtimeSocket {
   }
   private fail(): void {
     if (this.readyState >= 2) return;
+    // Error handlers may synchronously close the socket. Own teardown before
+    // notifying them so we send only one close and preserve the failure code.
+    this.readyState = 2;
     const error = new Event("error");
-    this.onerror?.(error);
-    this.dispatchEvent(error);
-    void this.bridge.closeSocket(this.id).catch(() => {});
-    this.finish(1006, "");
+    try {
+      this.onerror?.(error);
+      this.dispatchEvent(error);
+    } finally {
+      void this.bridge.closeSocket(this.id).catch(() => {});
+      this.finish(1006, "");
+    }
   }
   private finish(code: number, reason: string): void {
     if (this.readyState === 3) return;

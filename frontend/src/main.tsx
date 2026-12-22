@@ -27,6 +27,7 @@ import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { installClientTelemetry } from "./clientTelemetry";
 import { installRecordingAudioUnlock } from "./recordingAnnouncement";
 import { isDesktopBuild } from "./platform/build";
+import { clearSessionCache } from "./sessionCache";
 import { DesktopSessionGate } from "./components/desktop/DesktopSessionGate";
 import { saveSession } from "./utils";
 
@@ -71,7 +72,7 @@ function Application() {
   useEffect(
     () => () => {
       void queryClient.cancelQueries();
-      queryClient.clear();
+      clearSessionCache(queryClient);
     },
     [queryClient],
   );

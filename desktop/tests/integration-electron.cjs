@@ -3,7 +3,24 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const WebSocket = require("ws");
-const { app, safeStorage } = require("electron");
+const { app, safeStorage, ipcMain } = require("electron");
+const { once } = require("node:events");
+// Track only application channels, never Electron's private handlers.
+const handlers = new Set();
+const applicationHandlers = new Map();
+const handle = ipcMain.handle.bind(ipcMain), remove = ipcMain.removeHandler.bind(ipcMain);
+ipcMain.handle = (channel, handler) => {
+  handle(channel, handler);
+  if (channel.startsWith("meetspace:")) {
+    handlers.add(channel);
+    applicationHandlers.set(channel, handler);
+  }
+};
+ipcMain.removeHandler = channel => {
+  remove(channel);
+  handlers.delete(channel);
+  applicationHandlers.delete(channel);
+};
 // Set Chromium's profile before app readiness and before importing the app entry.
 const config = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 assert.ok(path.isAbsolute(config.userDataDir));
@@ -24,6 +41,34 @@ const { PASSWORD } = require("./fixtures/https-fixture.cjs");
     },
   });
   assert.ok(window);
+  const preload = fs.readFileSync(require.resolve("../dist/preload.js"), "utf8");
+  const expected = new Set(Array.from(preload.matchAll(/invoke\("(meetspace:[\w:-]+)"/g), match => match[1]));
+  assert.ok(expected.size > 0);
+  assert.deepEqual(handlers, expected);
+  // Use registered callbacks with synthetic invalid events. Test all supported
+  // arities so an argument-count rejection cannot mask a missing frame check.
+  const sender = window.webContents;
+  const senderFrame = sender.mainFrame;
+  let denials = 0;
+  for (const [channel, handler] of applicationHandlers) {
+    for (const event of [{ sender: {}, senderFrame }, { sender, senderFrame: { url: senderFrame.url } }, { sender, senderFrame: null }]) {
+      for (const args of [[], [null], [null, null]]) {
+        await assert.rejects(async () => handler(event, ...args), /Operation is not allowed/, channel);
+        denials++;
+      }
+    }
+    await assert.rejects(async () => handler({ sender, senderFrame }, null, null, null), /Operation is not allowed/, channel);
+    denials++;
+  }
+  console.log(JSON.stringify({ ipcChecked: applicationHandlers.size, denials }));
+  const loaded = once(window.webContents, "did-finish-load");
+  window.webContents.reload();
+  await loaded;
+  assert.deepEqual(handlers, expected);
+  app.once("will-quit", () => {
+    console.log(JSON.stringify({ ipcChannels: expected.size, remainingAtQuit: handlers.size }));
+    if (handlers.size) app.exit(1);
+  });
   assert.equal(safeStorage.isEncryptionAvailable(), true, "real OS protected storage must be available");
   let sequence = 0;
   const call = (method, ...args) => window.webContents.executeJavaScript(`window.meetspaceDesktop[${JSON.stringify(method)}](...${JSON.stringify(args)})`);

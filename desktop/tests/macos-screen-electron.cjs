@@ -32,6 +32,14 @@ let owner, patternWindow;
   try {
     owner = await startApp({ show: true, userDataDir: config.profile, rendererRoot: config.rendererRoot }); assert.ok(owner);
     report.before = access.status();
+    if (config.automatic) {
+      report.sourceChoice = 'automated fixture picker; selects only the named safe pattern window';
+      if (report.before !== 'granted') {
+        report.result = 'NOT_RUN';
+        report.reason = 'automation_requires_existing_screen_permission';
+        return;
+      }
+    }
     const preferences = owner.webContents.getLastWebPreferences();
     for (const [key, value] of Object.entries({ sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true })) assert.equal(preferences[key], value, key);
     report.sandbox = { sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true };
@@ -56,11 +64,23 @@ let owner, patternWindow;
     assert.ok(contains(area, initialPlacement.evidence.windowBounds), 'safe pattern is fully within the initial work area');
     report.initialWindowPlacement = initialPlacement.evidence;
     console.log('MACOS_SCREEN_READY ' + JSON.stringify({ pid: process.pid, scenario: config.scenario, progress: path.join(config.output, config.scenario + '-progress.json') }));
-    const deadline = Date.now() + 165000;
+    if (config.automatic) await owner.webContents.executeJavaScript("document.querySelector('#start').click()", true);
+    const deadline = Date.now() + (config.automatic ? 20_000 : 165_000);
+    let pickerAction = false;
     let sourceClosed = false, passedFrames = false, movedAtFrames = null, destinationSeenAtFrames = null, moveVerified = false;
     while (Date.now() < deadline) {
       const state = await owner.webContents.executeJavaScript('JSON.parse(JSON.stringify(window.__screenProbe))');
       report.after = access.status(); write(config.scenario + '-progress.json', { ...report, state });
+      if (config.automatic && !pickerAction && state.events.some(e => e.type === 'request')) {
+        pickerAction = await owner.webContents.executeJavaScript(`(() => {
+          const button = ${config.scenario === 'cancel'
+            ? "document.querySelector('#cancel')"
+            : "[...document.querySelectorAll('#choices > button')].find(item => item.textContent === 'Share safe pattern window')"};
+          if (!button) return false;
+          button.click();
+          return true;
+        })()`, true);
+      }
       if (state.events.some(e => e.type === 'denied') && !state.pending) {
         assert.equal(state.granted, false); assert.deepEqual(state.frames, {});
         report.result = 'NOT_RUN'; report.reason = 'native_screen_permission_unavailable'; report.state = state; break;

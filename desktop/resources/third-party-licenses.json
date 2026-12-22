@@ -3,10 +3,10 @@
   "applicationLicense": "UNLICENSED",
   "inventory": "actual installed production closure plus Vite injected helper, vendored QR generator, and chat reaction artwork; conservative installed peers included",
   "lockfiles": {
-    "frontend": "e2e6fd87f177c51c7f536a0b672c7f09d5ad935e64fb1583252fa03ba11d6d9a",
-    "desktop": "e514bebcbe84e4401bcaf838d1bdd350e2e364be1162e50f1c5cfc23ed77a4a6"
+    "frontend": "2b66b049f88c650b3bc6dacc56bfbec0af47fa4f49cfc22d332396305359a45d",
+    "desktop": "880a8b3391e18d843775300ac0f197914d4e56a01a4ce9ed1b43936ada8b4ed8"
   },
-  "noticesSha256": "9bac9ef98869977ae65e5239b3ce005ccdb692269cde60ef86bc3299cd1f6f28",
+  "noticesSha256": "fcbd05c3a1c5888a31c63b7902e49cc75942d388166e8042bb8648192aa82b0a",
   "separateNotices": [
     "LICENSE.electron.txt",
     "LICENSES.chromium.html"
@@ -65,6 +65,20 @@
         {
           "filename": "LICENSE",
           "sha256": "a405ee70c632bb938acb7ac5f210e814409b3760ea9d2329d8ed8ffcfd11a0e7"
+        }
+      ]
+    },
+    {
+      "name": "@types/react-dom",
+      "version": "19.3.0",
+      "license": "MIT",
+      "scopes": [
+        "frontend production dependency closure (including installed peers)"
+      ],
+      "licenses": [
+        {
+          "filename": "LICENSE",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
         }
       ]
     },
@@ -196,7 +210,7 @@
     },
     {
       "name": "react-router",
-      "version": "8.4.0",
+      "version": "8.5.5",
       "license": "MIT",
       "scopes": [
         "frontend production dependency closure (including installed peers)"
@@ -280,7 +294,7 @@
     },
     {
       "name": "vite",
-      "version": "8.3.5",
+      "version": "8.3.8",
       "license": "MIT",
       "scopes": [
         "bundled renderer build helper"
@@ -294,7 +308,7 @@
     },
     {
       "name": "ws",
-      "version": "8.22.0",
+      "version": "8.23.3",
       "license": "MIT",
       "scopes": [
         "shipped desktop JavaScript runtime (optional native accelerators excluded)"

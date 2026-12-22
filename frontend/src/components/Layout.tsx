@@ -12,7 +12,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api";
 import { isDesktopBuild } from "../platform/build";
-import { HeaderSlots } from "./WorkspaceHeader";
+import { HeaderActionsSlot } from "./WorkspaceHeader";
 import { useAppearance } from "../appearance";
 import { appBuild } from "../buildInfo";
 import { useDesktopRuntime, useWorkspaceShortcut } from "../platform/runtime";
@@ -43,7 +43,11 @@ import { NotificationBell } from "./NotificationBell";
 import { UnreadMessageCount } from "./UnreadMessageCount";
 import { useNotificationStream } from "../notifications";
 import { useCapabilities } from "../useCapabilities";
-import { BRAND_ASSET_VERSION, PRODUCT_NAME } from "../brand";
+import {
+  BRAND_ASSET_VERSION,
+  DESKTOP_BRAND_MARK,
+  PRODUCT_NAME,
+} from "../brand";
 import { AccountSettingsModal } from "./AccountSettingsModal";
 import { AccountSettingsContext } from "./AccountSettingsContext";
 import { DirectCallsProvider } from "./DirectCalls";
@@ -58,7 +62,6 @@ export function Layout() {
   const runtime = useDesktopRuntime();
   const appearance = useAppearance();
   const [focused, setFocused] = useState(false);
-  const [titleSlot, setTitleSlot] = useState<HTMLElement | null>(null);
   const [actionsSlot, setActionsSlot] = useState<HTMLElement | null>(null);
   const { user } = useAuth();
   useNotificationStream(user?.guestConferenceId ? undefined : user?.id);
@@ -226,9 +229,7 @@ export function Layout() {
             </button>
           </div>
         )}
-        <HeaderSlots.Provider
-          value={{ title: titleSlot, actions: actionsSlot }}
-        >
+        <HeaderActionsSlot.Provider value={actionsSlot}>
           <div
             className="app-shell desktop-workbench"
             data-desktop={isDesktopBuild || undefined}
@@ -244,12 +245,7 @@ export function Layout() {
                 className="desktop-brand"
                 aria-label="MeetSpace — встречи"
               >
-                <img
-                  src="/branding/desktop-brand-mark.svg"
-                  width="26"
-                  height="29"
-                  alt=""
-                />
+                <img src={DESKTOP_BRAND_MARK} width="26" height="29" alt="" />
                 <strong>{PRODUCT_NAME}</strong>
               </Link>
               <WorkspaceSearch />
@@ -471,7 +467,6 @@ export function Layout() {
                   <Menu aria-hidden="true" />
                 </button>
                 <h1 className="workspace-page-title">
-                  <span ref={setTitleSlot} />
                   <span className="workspace-default-title">
                     {sectionTitle}
                   </span>
@@ -559,7 +554,7 @@ export function Layout() {
               </span>
             </footer>
           </div>
-        </HeaderSlots.Provider>
+        </HeaderActionsSlot.Provider>
         {settingsDialog}
         {helpOpen && (
           <Modal

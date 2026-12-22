@@ -1,5 +1,5 @@
 // Execute the real runner sources with disposable fixtures and a real Node child.
-// Shortened clocks exercise termination and event-loop ownership without Electron.
+// Step through the runner's deadlines without depending on host scheduling.
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
@@ -27,13 +27,33 @@ async function worker(runner, mode, root) {
     },
   };
   const source = await fs.readFile(path.join(__dirname, runner), 'utf8');
+  // A loaded VM can deliver both shortened timeouts in one turn, before
+  // Node has a chance to dispatch a real child exit. Advance only after an
+  // ignored signal. For a delivered signal, wait for the real exit event
+  // under the independent three-second parent watchdog.
+  const pending = new Set();
+  const delays = [];
+  let delivered = false;
+  function schedule(callback, delay) {
+    delays.push(delay);
+    const timer = setImmediate(() => {
+      if (delivered) return;
+      pending.delete(timer);
+      callback();
+    });
+    pending.add(timer);
+    return timer;
+  }
+  function cancel(timer) {
+    pending.delete(timer);
+    clearImmediate(timer);
+  }
   process.argv = [process.execPath, runner, 'after'];
   await vm.runInNewContext(source, {
     __dirname, Buffer, process,
     console: { log: () => {}, error: (...args) => { state.errors.push(args.join(' ')); } },
-    setTimeout: (callback, delay) => setTimeout(callback,
-      delay === 30000 || delay === 240000 ? 80 : delay === 5000 ? 50 : delay === 10000 ? 100 : delay),
-    clearTimeout,
+    setTimeout: schedule,
+    clearTimeout: cancel,
     require: name => {
       if (name === 'node:fs/promises') return fakeFs;
       if (name === 'electron') return process.execPath;
@@ -50,7 +70,10 @@ async function worker(runner, mode, root) {
         child.unref = () => { state.unref = true; return unref(); };
         child.kill = signal => {
           state.signals.push(signal);
-          if (mode === 'term' || mode === 'kill' && signal === 'SIGKILL') return kill(signal);
+          if (mode === 'term' || mode === 'kill' && signal === 'SIGKILL') {
+            delivered = kill(signal);
+            return delivered;
+          }
           if (mode === 'signal-error') queueMicrotask(() => child.emit('error', new Error('Controlled signal failure')));
           return false;
         };
@@ -61,6 +84,8 @@ async function worker(runner, mode, root) {
       return require(name);
     },
   });
+  assert.deepEqual(delays, [runner === 'integration-runner.cjs' ? 30000 : 240000, 5000, 10000]);
+  assert.equal(pending.size, 0, 'runner must cancel unused deadlines');
   state.completed = true;
   await fs.writeFile(report, JSON.stringify(state));
 }

@@ -1,8 +1,17 @@
 import { serviceOrigin } from "../platform/urls";
 import { isDesktopBuild } from "../platform/build";
 import { NativeSaveButton } from "./desktop/NativeAssets";
-import { Fragment, useEffect, useRef, useState } from "react";
 import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  skipToken,
   useInfiniteQuery,
   useMutation,
   useQuery,
@@ -58,6 +67,8 @@ import { MessagingSkeleton } from "./MessagingSkeleton";
 import { CallHistoryMessage } from "./CallHistoryMessage";
 import "./chat-design.css";
 import "./message-thread.css";
+
+const outboxLimit = 100;
 
 function isAccessDenied(error: unknown) {
   return error instanceof ApiError && [403, 404].includes(error.status);
@@ -173,6 +184,7 @@ export function MessageThread({
   const mounted = useRef(true);
   const downloadController = useRef<AbortController | null>(null);
   type PendingMessage = {
+    threadKey: string;
     clientRequestId: string;
     text: string;
     attachments: ChatAttachment[];
@@ -181,23 +193,31 @@ export function MessageThread({
     createdAt: string;
     state: "sending" | "failed";
   };
-  // Keep unsent messages across chat navigation, scoped to this account/server.
-  // QueryClient.clear() on logout/server switch removes this session-only queue.
-  const outboxKey = [
-    "chat-outbox",
-    serviceOrigin(),
-    user?.id,
-    historyKey,
-    scopeId,
-  ];
-  const { data: pending } = useQuery<PendingMessage[]>({
+  // Only one session queue survives navigation. A disabled per-thread query
+  // with infinite retention would also keep every empty chat alive.
+  const origin = serviceOrigin();
+  const outboxKey = useMemo(
+    () => ["chat-outbox", origin, user?.id],
+    [origin, user?.id],
+  );
+  const threadKey = historyKey + ":" + scopeId;
+  const { data: outbox = [] } = useQuery<PendingMessage[]>({
     queryKey: outboxKey,
-    queryFn: () => [],
+    queryFn: skipToken,
     initialData: [],
-    enabled: false,
     gcTime: Infinity,
   });
-  const setPending = (
+  const pending = useMemo(
+    () => outbox.filter((message) => message.threadKey === threadKey),
+    [outbox, threadKey],
+  );
+  const matches = (message: PendingMessage, id: string) =>
+    message.threadKey === threadKey && message.clientRequestId === id;
+  const hasPending = (id: string) =>
+    client
+      .getQueryData<PendingMessage[]>(outboxKey)
+      ?.some((message) => matches(message, id));
+  const updateOutbox = (
     update: (current: PendingMessage[]) => PendingMessage[],
   ) =>
     client.setQueryData<PendingMessage[]>(outboxKey, (current) =>
@@ -275,10 +295,14 @@ export function MessageThread({
   }, [accessDenied, onAccessDenied]);
   const historyUnavailable =
     isAccessDenied(query.error) || isAccessDenied(read.error);
-  const history = historyUnavailable
-    ? []
-    : mergeChatPages(query.data?.pages || []);
-  const messages = history.filter((message) => !hidden.has(message.id));
+  const history = useMemo(
+    () => (historyUnavailable ? [] : mergeChatPages(query.data?.pages || [])),
+    [historyUnavailable, query.data?.pages],
+  );
+  const messages = useMemo(
+    () => history.filter((message) => !hidden.has(message.id)),
+    [history, hidden],
+  );
   useEffect(() => {
     if (!historyUnavailable) return;
     downloadController.current?.abort();
@@ -289,16 +313,23 @@ export function MessageThread({
     setEditText("");
   }, [historyUnavailable]);
   const canForward = !!user && !user.guestConferenceId && !historyUnavailable;
-  const canDelete = (message: ChatMessage) =>
-    !readOnly &&
-    !historyUnavailable &&
-    !message.call &&
-    !message.deletedAt &&
-    (message.senderId === user?.id || mayModerate);
-  const selectable = messages.filter(
-    (message) =>
-      !message.deletedAt && !message.call && (canForward || canDelete(message)),
+  const canDelete = useCallback(
+    (message: ChatMessage) =>
+      !readOnly &&
+      !historyUnavailable &&
+      !message.call &&
+      !message.deletedAt &&
+      (message.senderId === user?.id || mayModerate),
+    [readOnly, historyUnavailable, user?.id, mayModerate],
   );
+  const selectable = selectedIds
+    ? messages.filter(
+        (message) =>
+          !message.deletedAt &&
+          !message.call &&
+          (canForward || canDelete(message)),
+      )
+    : [];
   const selectedItems = selectable.filter((message) =>
     selectedIds?.has(message.id),
   );
@@ -319,23 +350,38 @@ export function MessageThread({
   useEffect(() => {
     if (selecting) selectionHeader.current?.focus();
   }, [selecting]);
-  function toggleSelected(id: string) {
-    if (batch.current) return;
-    setSelectedIds((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }
-  const confirmedRequests = new Set(
-    history
-      .filter((message) => message.senderId === user?.id)
-      .map((message) => message.clientRequestId),
-  );
+  // A refresh may confirm delivery after the HTTP response was lost.
+  // Remove those records too, including their attachment metadata.
+  const confirmedRequests = useMemo(() => {
+    const ids = new Set<string>();
+    if (pending.length) {
+      for (const item of history) {
+        if (item.senderId === user?.id && item.clientRequestId)
+          ids.add(item.clientRequestId);
+      }
+    }
+    return ids;
+  }, [pending.length, history, user?.id]);
   const unconfirmed = pending.filter(
     (message) => !confirmedRequests.has(message.clientRequestId),
   );
+  useEffect(() => {
+    if (pending.length === unconfirmed.length) return;
+    client.setQueryData<PendingMessage[]>(outboxKey, (current) =>
+      current?.filter(
+        (message) =>
+          message.threadKey !== threadKey ||
+          !confirmedRequests.has(message.clientRequestId),
+      ),
+    );
+  }, [
+    client,
+    outboxKey,
+    threadKey,
+    confirmedRequests,
+    pending.length,
+    unconfirmed.length,
+  ]);
   const latest = history.at(-1)?.id;
 
   /** Обновляет историю и счётчик непрочитанных сообщений после изменения на сервере. */
@@ -363,7 +409,7 @@ export function MessageThread({
     }) => transport.sendMessage(scopeId, body),
     onSuccess: ({ item }, body) => {
       // A result may finish after navigation; never recreate a cleared account queue.
-      if (!client.getQueryState(outboxKey)) return;
+      if (!hasPending(body.clientRequestId)) return;
       client.setQueryData<InfiniteData<ChatPage>>(
         [historyKey, scopeId, user?.id],
         (current) =>
@@ -376,10 +422,8 @@ export function MessageThread({
               }
             : current,
       );
-      setPending((current) =>
-        current.filter(
-          (message) => message.clientRequestId !== body.clientRequestId,
-        ),
+      updateOutbox((current) =>
+        current.filter((message) => !matches(message, body.clientRequestId)),
       );
       invalidate();
       if (mounted.current) {
@@ -388,10 +432,10 @@ export function MessageThread({
       }
     },
     onError: (_error, body) => {
-      if (client.getQueryState(outboxKey))
-        setPending((current) =>
+      if (hasPending(body.clientRequestId))
+        updateOutbox((current) =>
           current.map((message) =>
-            message.clientRequestId === body.clientRequestId
+            matches(message, body.clientRequestId)
               ? { ...message, state: "failed" }
               : message,
           ),
@@ -496,15 +540,6 @@ export function MessageThread({
     },
   });
 
-  async function copyMessage(text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setSelectionNotice("Текст сообщения скопирован.");
-    } catch {
-      setSelectionNotice("Не удалось скопировать текст сообщения.");
-    }
-  }
-
   useEffect(() => {
     if (readOnly) {
       setReply(null);
@@ -542,26 +577,33 @@ export function MessageThread({
     if (!open || !visible || !latest) return;
     const element = viewport.current;
     if (!element) return;
+    const rows = element.querySelectorAll<HTMLElement>(
+      'article[data-testid^="chat-message-"]',
+    );
     /** Проверяет край с новыми сообщениями и сохраняет место чтения старой истории. */
     const observe = () => {
       newestVisible.current =
         element.scrollHeight - element.scrollTop - element.clientHeight < 40;
       if (personal) {
         const bounds = element.getBoundingClientRect();
-        const anchor = Array.from(
-          element.querySelectorAll<HTMLElement>(
-            'article[data-testid^="chat-message-"]',
-          ),
-        ).find((node) => {
-          const rect = node.getBoundingClientRect();
-          return rect.bottom > bounds.top && rect.top < bounds.bottom;
-        });
-        readingAnchor.current = anchor
-          ? {
-              id: anchor.dataset.testid!,
-              offset: anchor.getBoundingClientRect().top - bounds.top,
-            }
-          : null;
+        // Confirmed messages are ordered vertically. Their heights may vary.
+        let low = 0,
+          high = rows.length;
+        while (low < high) {
+          const mid = Math.floor((low + high) / 2);
+          if (rows[mid].getBoundingClientRect().bottom <= bounds.top)
+            low = mid + 1;
+          else high = mid;
+        }
+        const anchor = rows[low];
+        const rect = anchor?.getBoundingClientRect();
+        readingAnchor.current =
+          rect && rect.top < bounds.bottom
+            ? {
+                id: anchor.dataset.testid!,
+                offset: rect.top - bounds.top,
+              }
+            : null;
       }
       setReadCandidate(
         document.visibilityState === "visible" &&
@@ -578,9 +620,9 @@ export function MessageThread({
         olderAnchor.current.height;
       olderAnchor.current = null;
     } else if (!initialScroll.current && focused) {
-      const target = Array.from(
-        element.querySelectorAll<HTMLElement>("[data-testid]"),
-      ).find((node) => node.dataset.testid === `chat-message-${focused}`);
+      const target = Array.from(rows).find(
+        (node) => node.dataset.testid === `chat-message-${focused}`,
+      );
       target?.scrollIntoView?.({ block: "center" });
       target?.focus({ preventScroll: true });
     } else if (!initialScroll.current || newestVisible.current) {
@@ -588,11 +630,9 @@ export function MessageThread({
       setHasNewMessages(false);
     } else if (previousLatest.current && previousLatest.current !== latest) {
       if (personal && readingAnchor.current) {
-        const anchor = Array.from(
-          element.querySelectorAll<HTMLElement>(
-            'article[data-testid^="chat-message-"]',
-          ),
-        ).find((node) => node.dataset.testid === readingAnchor.current!.id);
+        const anchor = Array.from(rows).find(
+          (node) => node.dataset.testid === readingAnchor.current!.id,
+        );
         if (anchor)
           element.scrollTop +=
             anchor.getBoundingClientRect().top -
@@ -628,7 +668,7 @@ export function MessageThread({
     open,
     visible,
     latest,
-    messages.length,
+    messages,
     query.isFetchingNextPage,
     focused,
     focusRequest,
@@ -745,7 +785,18 @@ export function MessageThread({
       setValidation("Добавьте текст (до 4000 символов) или файл.");
       return;
     }
+    // Read the latest queue synchronously, including sends in other panels.
+    // Refuse before touching the composer; retries never need a new slot.
+    const current = client.getQueryData<PendingMessage[]>(outboxKey);
+    if (!current) return;
+    if (current.length >= outboxLimit) {
+      setValidation(
+        `В очереди уже ${outboxLimit} сообщений. Повторите отправку одного из них, чтобы освободить место. Черновик остался в поле ввода.`,
+      );
+      return;
+    }
     const message: PendingMessage = {
+      threadKey,
       clientRequestId: crypto.randomUUID(),
       text: text.trim(),
       replyTo: reply?.id,
@@ -754,7 +805,7 @@ export function MessageThread({
       createdAt: new Date().toISOString(),
       state: "sending",
     };
-    setPending((current) => [...current, message]);
+    updateOutbox((current) => [...current, message]);
     setText("");
     setReply(null);
     setAttachments([]);
@@ -765,12 +816,18 @@ export function MessageThread({
 
   // A retry reuses the original request ID, even if the response was lost.
   const deliver = (message: PendingMessage) => {
-    if (readOnly || sendActive.current || send.isPending) return;
+    if (
+      readOnly ||
+      sendActive.current ||
+      send.isPending ||
+      !hasPending(message.clientRequestId)
+    )
+      return;
     sendActive.current = true;
     newestVisible.current = true;
-    setPending((current) =>
+    updateOutbox((current) =>
       current.map((item) =>
-        item.clientRequestId === message.clientRequestId
+        matches(item, message.clientRequestId)
           ? { ...item, state: "sending" }
           : item,
       ),
@@ -787,59 +844,188 @@ export function MessageThread({
    * Получает временную ссылку на приватное вложение и проверяет допустимую схему адреса.
    * @args file — вложение сообщения, доступ к которому проверит сервер.
    */
-  const prepareDownload = async (file: ChatAttachment) => {
-    setDownloadError("");
-    downloadController.current?.abort();
-    const controller = new AbortController();
-    downloadController.current = controller;
-    try {
-      const result = await transport.attachmentDownload(scopeId, file.id);
-      controller.signal.throwIfAborted();
-      const url = new URL(result.url, serviceOrigin());
-      if (requireAuthenticatedDownloads && result.authenticated !== true)
-        throw new Error("unauthenticated_group_file");
-      if (result.authenticated === true) {
-        const path = `/api/v1/${personal ? "conversations" : "conferences"}/${encodeURIComponent(scopeId)}/attachments/${encodeURIComponent(file.id)}/content`;
-        if (
-          url.origin !== serviceOrigin() ||
-          url.pathname !== path ||
-          url.search ||
-          url.hash
-        )
-          throw new Error("invalid_private_file_url");
-        const blob = await transport.attachmentContent(
-          scopeId,
-          file.id,
-          controller.signal,
-        );
+  const prepareDownload = useCallback(
+    async (file: ChatAttachment) => {
+      setDownloadError("");
+      downloadController.current?.abort();
+      const controller = new AbortController();
+      downloadController.current = controller;
+      try {
+        const result = await transport.attachmentDownload(scopeId, file.id);
+        controller.signal.throwIfAborted();
+        const url = new URL(result.url, serviceOrigin());
+        if (requireAuthenticatedDownloads && result.authenticated !== true)
+          throw new Error("unauthenticated_group_file");
+        if (result.authenticated === true) {
+          const path = `/api/v1/${personal ? "conversations" : "conferences"}/${encodeURIComponent(scopeId)}/attachments/${encodeURIComponent(file.id)}/content`;
+          if (
+            url.origin !== serviceOrigin() ||
+            url.pathname !== path ||
+            url.search ||
+            url.hash
+          )
+            throw new Error("invalid_private_file_url");
+          const blob = await transport.attachmentContent(
+            scopeId,
+            file.id,
+            controller.signal,
+          );
+          if (!mounted.current || controller.signal.aborted) return;
+          setDownload({
+            id: file.id,
+            url: URL.createObjectURL(blob),
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          });
+          return;
+        }
+        if (!["http:", "https:"].includes(url.protocol))
+          throw new Error("invalid_download_url");
         if (!mounted.current || controller.signal.aborted) return;
         setDownload({
           id: file.id,
-          url: URL.createObjectURL(blob),
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          url: url.toString(),
+          expiresAt: result.expiresAt,
         });
-        return;
+      } catch (error) {
+        if (
+          mounted.current &&
+          !controller.signal.aborted &&
+          error instanceof ApiError &&
+          error.status === 403
+        )
+          onAccessDenied?.();
+        if (mounted.current && !controller.signal.aborted)
+          setDownloadError(errorMessage(error));
       }
-      if (!["http:", "https:"].includes(url.protocol))
-        throw new Error("invalid_download_url");
-      if (!mounted.current || controller.signal.aborted) return;
-      setDownload({
-        id: file.id,
-        url: url.toString(),
-        expiresAt: result.expiresAt,
-      });
-    } catch (error) {
-      if (
-        mounted.current &&
-        !controller.signal.aborted &&
-        error instanceof ApiError &&
-        error.status === 403
-      )
-        onAccessDenied?.();
-      if (mounted.current && !controller.signal.aborted)
-        setDownloadError(errorMessage(error));
-    }
-  };
+    },
+    [
+      transport,
+      scopeId,
+      requireAuthenticatedDownloads,
+      personal,
+      onAccessDenied,
+    ],
+  );
+
+  const { mutate: pinMessage, isPending: pinning } = pin;
+  const { mutate: bookmarkMessage, isPending: bookmarking } = bookmark;
+  const { reset: resetEdit } = edit;
+  const { reset: resetRemove } = remove;
+  const sending = send.isPending;
+  const removingSelection = removeSelected.isPending;
+  // A draft change does not affect history. Keep handlers current without
+  // depending on the mutation result objects, which change on every render.
+  const rowControls = useMemo<MessageControls>(
+    () => ({
+      scopeId,
+      personal,
+      readOnly,
+      visible,
+      canForward,
+      mayBookmark,
+      hidden,
+      download,
+      prepareDownload,
+      sending,
+      removingSelection,
+      pinning,
+      pinMessage,
+      bookmarking,
+      bookmarkMessage,
+      focusComposer: () => composer.current,
+      reply: setReply,
+      toggleSelected(id: string) {
+        if (batch.current) return;
+        setSelectedIds((current) => {
+          const next = new Set(current);
+          if (next.has(id)) next.delete(id);
+          else next.add(id);
+          return next;
+        });
+      },
+      async copyMessage(text: string) {
+        try {
+          await navigator.clipboard.writeText(text);
+          setSelectionNotice("Текст сообщения скопирован.");
+        } catch {
+          setSelectionNotice("Не удалось скопировать текст сообщения.");
+        }
+      },
+      forward(message) {
+        setSelectionNotice("");
+        setForwarding([message]);
+      },
+      select(message) {
+        setSelectionNotice("");
+        setSelectedIds(new Set([message.id]));
+      },
+      edit(message) {
+        setEditing(message);
+        setEditText(message.text);
+        resetEdit();
+      },
+      remove(message) {
+        setDeleting(message);
+        resetRemove();
+      },
+    }),
+    [
+      scopeId,
+      personal,
+      readOnly,
+      visible,
+      canForward,
+      mayBookmark,
+      hidden,
+      download,
+      prepareDownload,
+      sending,
+      removingSelection,
+      pinning,
+      pinMessage,
+      bookmarking,
+      bookmarkMessage,
+      resetEdit,
+      resetRemove,
+    ],
+  );
+
+  const today = chatDayKey(new Date().toISOString());
+  const historyRows = useMemo(() => {
+    let previousDay = "";
+    return messages.map((message) => {
+      const day = chatDayKey(message.createdAt);
+      const showDay = day && day !== previousDay;
+      previousDay = day;
+      return (
+        <Fragment key={message.id}>
+          {showDay && (
+            <div className="chat-day-label">
+              <span>{chatDayLabel(message.createdAt)}</span>
+            </div>
+          )}
+          <MessageRow
+            message={message}
+            controls={rowControls}
+            own={message.senderId === user?.id}
+            canDelete={canDelete(message)}
+            focused={message.id === focused}
+            selecting={selecting}
+            selected={!!selectedIds?.has(message.id)}
+          />
+        </Fragment>
+      );
+    });
+  }, [
+    messages,
+    rowControls,
+    user?.id,
+    canDelete,
+    focused,
+    selecting,
+    selectedIds,
+    today,
+  ]);
 
   const unread =
     read.data?.item.unreadCount ?? query.data?.pages[0]?.unreadCount ?? 0;
@@ -1060,377 +1246,7 @@ export function MessageThread({
                 </p>
               </div>
             )}
-            {messages.map((message, index) => {
-              const own = message.senderId === user?.id;
-              const eligible =
-                !message.deletedAt &&
-                !message.call &&
-                (canForward || canDelete(message));
-              const selected = eligible && !!selectedIds?.has(message.id);
-              const day = chatDayKey(message.createdAt);
-              return (
-                <Fragment key={message.id}>
-                  {day &&
-                    (!index ||
-                      day !== chatDayKey(messages[index - 1].createdAt)) && (
-                      <div className="chat-day-label">
-                        <span>{chatDayLabel(message.createdAt)}</span>
-                      </div>
-                    )}
-                  <article
-                    className={`chat-message ${own ? "chat-message-own" : ""} ${message.id === focused ? "chat-message-focused" : ""}`}
-                    data-selected={selected || undefined}
-                    onClick={(event) => {
-                      if (
-                        selecting &&
-                        eligible &&
-                        !(event.target as Element).closest(
-                          "button,a,input,label",
-                        )
-                      )
-                        toggleSelected(message.id);
-                    }}
-                    onContextMenu={(event) => {
-                      if (
-                        selecting ||
-                        (event.target as Element).closest(
-                          "a, button, input, textarea, select, [contenteditable=true]",
-                        )
-                      )
-                        return;
-                      const selection = document.getSelection();
-                      if (
-                        selection &&
-                        !selection.isCollapsed &&
-                        (event.currentTarget.contains(selection.anchorNode) ||
-                          event.currentTarget.contains(selection.focusNode))
-                      )
-                        return;
-                      const trigger =
-                        event.currentTarget.querySelector<HTMLButtonElement>(
-                          ".chat-message-tools [aria-haspopup=dialog]",
-                        );
-                      if (!trigger) return;
-                      event.preventDefault();
-                      trigger.focus({ preventScroll: true });
-                      trigger.click();
-                    }}
-                    data-testid={`chat-message-${message.id}`}
-                    tabIndex={message.id === focused ? -1 : undefined}
-                    aria-current={message.id === focused ? "true" : undefined}
-                  >
-                    <span className="chat-message-avatar" aria-hidden="true">
-                      {initials(message.senderName)}
-                    </span>
-                    <div
-                      className="chat-message-content"
-                      inert={selecting || undefined}
-                    >
-                      <div className="chat-message-bubble">
-                        {(!personal || !own) && (
-                          <header>
-                            <strong>{message.senderName}</strong>
-                            {own && (
-                              <span className="chat-message-self">вы</span>
-                            )}
-                          </header>
-                        )}
-                        {message.forwardedFrom && !message.deletedAt && (
-                          <span className="chat-forwarded">
-                            <Forward size={14} />
-                            Переслано от {message.forwardedFrom.senderName}
-                          </span>
-                        )}
-                        {message.replyPreview &&
-                          !hidden.has(message.replyPreview.id) && (
-                            <blockquote>
-                              <strong>{message.replyPreview.senderName}</strong>
-                              <span>
-                                {message.replyPreview.deleted
-                                  ? "Сообщение удалено"
-                                  : message.replyPreview.text || "Вложение"}
-                              </span>
-                            </blockquote>
-                          )}
-                        {message.call && !message.deletedAt && (
-                          <CallHistoryMessage call={message.call} />
-                        )}
-                        {(message.deletedAt ||
-                          (!message.call && message.text)) && (
-                          <p
-                            className={
-                              message.deletedAt
-                                ? "chat-text muted"
-                                : "chat-text"
-                            }
-                          >
-                            {message.deletedAt
-                              ? "Сообщение удалено"
-                              : message.text}
-                          </p>
-                        )}
-                        {!message.deletedAt &&
-                          message.attachments.map((file) => (
-                            <div className="chat-attachment" key={file.id}>
-                              <span className="chat-file-icon">
-                                <FileText size={24} aria-hidden="true" />
-                              </span>
-                              <span className="chat-file-copy">
-                                <strong>{file.filename}</strong>
-                                <small>
-                                  {file.filename
-                                    .split(".")
-                                    .at(-1)
-                                    ?.toUpperCase()}{" "}
-                                  · {formatBytes(file.size)}
-                                </small>
-                              </span>
-                              {isDesktopBuild ? (
-                                <NativeSaveButton
-                                  asset={{
-                                    kind: "attachment",
-                                    scope: personal
-                                      ? "conversation"
-                                      : "conference",
-                                    scopeId,
-                                    attachmentId: file.id,
-                                    filename: file.filename,
-                                  }}
-                                  className="icon-button chat-file-download"
-                                  aria-label={`Скачать файл: ${file.filename}`}
-                                  title={file.filename}
-                                >
-                                  <Download size={18} aria-hidden="true" />
-                                </NativeSaveButton>
-                              ) : download?.id === file.id ? (
-                                <a
-                                  className="icon-button chat-file-download"
-                                  href={download.url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  download
-                                  aria-label="Скачать файл"
-                                  title={file.filename}
-                                >
-                                  <Download size={18} aria-hidden="true" />
-                                </a>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="icon-button chat-file-download"
-                                  aria-label="Получить ссылку"
-                                  title="Получить ссылку на скачивание"
-                                  onClick={() => void prepareDownload(file)}
-                                >
-                                  <Download size={18} aria-hidden="true" />
-                                </button>
-                              )}
-                            </div>
-                          ))}
-                        <footer
-                          className={
-                            personal
-                              ? "chat-personal-message-meta"
-                              : "chat-message-meta"
-                          }
-                        >
-                          {personal && message.pinned && !message.deletedAt && (
-                            <span aria-label="Закреплено" title="Закреплено">
-                              <Pin size={13} aria-hidden="true" />
-                            </span>
-                          )}
-                          {message.version > 1 &&
-                            !message.deletedAt &&
-                            !message.call && <span>изменено</span>}
-                          <time
-                            dateTime={message.createdAt}
-                            title={formatDate(message.createdAt)}
-                          >
-                            {chatTime(message.createdAt)}
-                          </time>
-                          {own && !message.deletedAt && (
-                            <span
-                              className="chat-sent-status"
-                              title="Отправлено"
-                              aria-label="Отправлено"
-                            >
-                              <Check size={13} aria-hidden="true" />
-                            </span>
-                          )}
-                        </footer>
-                      </div>
-                    </div>
-                    {selecting && eligible && (
-                      <label className="chat-message-select">
-                        <input
-                          type="checkbox"
-                          checked={selected}
-                          disabled={removeSelected.isPending}
-                          aria-label={`Выбрать сообщение от ${message.senderName}: ${message.text || "Вложение"}`}
-                          onChange={() => toggleSelected(message.id)}
-                        />
-                        <span aria-hidden="true">
-                          <Check size={15} />
-                        </span>
-                      </label>
-                    )}
-                    {visible &&
-                      !selecting &&
-                      !message.deletedAt &&
-                      !message.call &&
-                      (!readOnly ||
-                        mayBookmark ||
-                        canForward ||
-                        !!message.text) && (
-                        <div className="chat-message-tools">
-                          <ChatMessageActions
-                            message={message}
-                            own={own}
-                            actions={[
-                              ...(!readOnly
-                                ? [
-                                    {
-                                      label: "Ответить",
-                                      icon: (
-                                        <Reply size={19} aria-hidden="true" />
-                                      ),
-                                      disabled: send.isPending,
-                                      returnFocus: () => composer.current,
-                                      run: () => setReply(message),
-                                    },
-                                  ]
-                                : []),
-                              ...(message.text
-                                ? [
-                                    {
-                                      label: "Копировать",
-                                      icon: (
-                                        <Copy size={19} aria-hidden="true" />
-                                      ),
-                                      run: () => void copyMessage(message.text),
-                                    },
-                                  ]
-                                : []),
-                              ...(canForward
-                                ? [
-                                    {
-                                      label: "Переслать",
-                                      icon: (
-                                        <ArrowRight
-                                          size={19}
-                                          aria-hidden="true"
-                                        />
-                                      ),
-                                      run: () => {
-                                        setSelectionNotice("");
-                                        setForwarding([message]);
-                                      },
-                                    },
-                                  ]
-                                : []),
-                              ...(eligible
-                                ? [
-                                    {
-                                      label: "Выбрать",
-                                      icon: (
-                                        <CircleCheck
-                                          size={19}
-                                          aria-hidden="true"
-                                        />
-                                      ),
-                                      run: () => {
-                                        setSelectionNotice("");
-                                        setSelectedIds(new Set([message.id]));
-                                      },
-                                    },
-                                  ]
-                                : []),
-                              ...(personal && canForward && !readOnly
-                                ? [
-                                    {
-                                      label: message.pinned
-                                        ? "Открепить"
-                                        : "Закрепить",
-                                      icon: message.pinned ? (
-                                        <PinOff size={19} aria-hidden="true" />
-                                      ) : (
-                                        <Pin size={19} aria-hidden="true" />
-                                      ),
-                                      pressed: !!message.pinned,
-                                      disabled: pin.isPending,
-                                      run: () =>
-                                        pin.mutate({
-                                          messageId: message.id,
-                                          pinned: !message.pinned,
-                                        }),
-                                    },
-                                  ]
-                                : []),
-                              ...(mayBookmark
-                                ? [
-                                    {
-                                      label: message.important
-                                        ? "Убрать из важных"
-                                        : "В важные",
-                                      icon: (
-                                        <Star
-                                          size={19}
-                                          aria-hidden="true"
-                                          fill={
-                                            message.important
-                                              ? "currentColor"
-                                              : "none"
-                                          }
-                                        />
-                                      ),
-                                      pressed: !!message.important,
-                                      disabled: bookmark.isPending,
-                                      run: () =>
-                                        bookmark.mutate({
-                                          messageId: message.id,
-                                          important: !message.important,
-                                        }),
-                                    },
-                                  ]
-                                : []),
-                              ...(!readOnly && own && !message.forwardedFrom
-                                ? [
-                                    {
-                                      label: "Изменить",
-                                      icon: (
-                                        <Pencil size={19} aria-hidden="true" />
-                                      ),
-                                      run: () => {
-                                        setEditing(message);
-                                        setEditText(message.text);
-                                        edit.reset();
-                                      },
-                                    },
-                                  ]
-                                : []),
-                              ...(canDelete(message)
-                                ? [
-                                    {
-                                      label: "Удалить",
-                                      icon: (
-                                        <Trash2 size={19} aria-hidden="true" />
-                                      ),
-                                      danger: true,
-                                      run: () => {
-                                        setDeleting(message);
-                                        remove.reset();
-                                      },
-                                    },
-                                  ]
-                                : []),
-                            ]}
-                          />
-                        </div>
-                      )}
-                  </article>
-                </Fragment>
-              );
-            })}
+            {historyRows}
             {pendingMessages}
             <span
               ref={lastMarker}
@@ -1735,3 +1551,360 @@ export function MessageThread({
     </section>
   );
 }
+
+type MessageControls = {
+  scopeId: string;
+  personal: boolean;
+  readOnly: boolean;
+  visible: boolean;
+  canForward: boolean;
+  mayBookmark: boolean;
+  hidden: ReadonlySet<string>;
+  download: { id: string; url: string } | null;
+  prepareDownload: (file: ChatAttachment) => Promise<void>;
+  sending: boolean;
+  removingSelection: boolean;
+  pinning: boolean;
+  pinMessage: (value: { messageId: string; pinned: boolean }) => void;
+  bookmarking: boolean;
+  bookmarkMessage: (value: { messageId: string; important: boolean }) => void;
+  focusComposer: () => HTMLTextAreaElement | null;
+  reply: (message: ChatMessage) => void;
+  toggleSelected: (id: string) => void;
+  copyMessage: (text: string) => Promise<void>;
+  forward: (message: ChatMessage) => void;
+  select: (message: ChatMessage) => void;
+  edit: (message: ChatMessage) => void;
+  remove: (message: ChatMessage) => void;
+};
+
+// Query preserves the identity of unchanged messages. A single edited message
+// can refresh its attachment and actions without rebuilding every other row.
+const MessageRow = memo(function MessageRow({
+  message,
+  controls,
+  own,
+  focused,
+  canDelete,
+  selecting,
+  selected: checked,
+}: {
+  message: ChatMessage;
+  controls: MessageControls;
+  own: boolean;
+  focused: boolean;
+  canDelete: boolean;
+  selecting: boolean;
+  selected: boolean;
+}) {
+  const {
+    scopeId,
+    personal,
+    readOnly,
+    visible,
+    canForward,
+    mayBookmark,
+    hidden,
+    download,
+    prepareDownload,
+    sending,
+    removingSelection,
+    pinning,
+    pinMessage,
+    bookmarking,
+    bookmarkMessage,
+    toggleSelected,
+    copyMessage,
+  } = controls;
+  const eligible =
+    !message.deletedAt && !message.call && (canForward || canDelete);
+  const selected = eligible && checked;
+  return (
+    <article
+      className={`chat-message ${own ? "chat-message-own" : ""} ${focused ? "chat-message-focused" : ""}`}
+      data-selected={selected || undefined}
+      onClick={(event) => {
+        if (
+          selecting &&
+          eligible &&
+          !(event.target as Element).closest("button,a,input,label")
+        )
+          toggleSelected(message.id);
+      }}
+      onContextMenu={(event) => {
+        if (
+          selecting ||
+          (event.target as Element).closest(
+            "a, button, input, textarea, select, [contenteditable=true]",
+          )
+        )
+          return;
+        const selection = document.getSelection();
+        if (
+          selection &&
+          !selection.isCollapsed &&
+          (event.currentTarget.contains(selection.anchorNode) ||
+            event.currentTarget.contains(selection.focusNode))
+        )
+          return;
+        const trigger = event.currentTarget.querySelector<HTMLButtonElement>(
+          ".chat-message-tools [aria-haspopup=dialog]",
+        );
+        if (!trigger) return;
+        event.preventDefault();
+        trigger.focus({ preventScroll: true });
+        trigger.click();
+      }}
+      data-testid={`chat-message-${message.id}`}
+      tabIndex={focused ? -1 : undefined}
+      aria-current={focused ? "true" : undefined}
+    >
+      <span className="chat-message-avatar" aria-hidden="true">
+        {initials(message.senderName)}
+      </span>
+      <div className="chat-message-content" inert={selecting || undefined}>
+        <div className="chat-message-bubble">
+          {(!personal || !own) && (
+            <header>
+              <strong>{message.senderName}</strong>
+              {own && <span className="chat-message-self">вы</span>}
+            </header>
+          )}
+          {message.forwardedFrom && !message.deletedAt && (
+            <span className="chat-forwarded">
+              <Forward size={14} />
+              Переслано от {message.forwardedFrom.senderName}
+            </span>
+          )}
+          {message.replyPreview && !hidden.has(message.replyPreview.id) && (
+            <blockquote>
+              <strong>{message.replyPreview.senderName}</strong>
+              <span>
+                {message.replyPreview.deleted
+                  ? "Сообщение удалено"
+                  : message.replyPreview.text || "Вложение"}
+              </span>
+            </blockquote>
+          )}
+          {message.call && !message.deletedAt && (
+            <CallHistoryMessage call={message.call} />
+          )}
+          {(message.deletedAt || (!message.call && message.text)) && (
+            <p className={message.deletedAt ? "chat-text muted" : "chat-text"}>
+              {message.deletedAt ? "Сообщение удалено" : message.text}
+            </p>
+          )}
+          {!message.deletedAt &&
+            message.attachments.map((file) => (
+              <div className="chat-attachment" key={file.id}>
+                <span className="chat-file-icon">
+                  <FileText size={24} aria-hidden="true" />
+                </span>
+                <span className="chat-file-copy">
+                  <strong>{file.filename}</strong>
+                  <small>
+                    {file.filename.split(".").at(-1)?.toUpperCase()} ·{" "}
+                    {formatBytes(file.size)}
+                  </small>
+                </span>
+                {isDesktopBuild ? (
+                  <NativeSaveButton
+                    asset={{
+                      kind: "attachment",
+                      scope: personal ? "conversation" : "conference",
+                      scopeId,
+                      attachmentId: file.id,
+                      filename: file.filename,
+                    }}
+                    className="icon-button chat-file-download"
+                    aria-label={`Скачать файл: ${file.filename}`}
+                    title={file.filename}
+                  >
+                    <Download size={18} aria-hidden="true" />
+                  </NativeSaveButton>
+                ) : download?.id === file.id ? (
+                  <a
+                    className="icon-button chat-file-download"
+                    href={download.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    download
+                    aria-label="Скачать файл"
+                    title={file.filename}
+                  >
+                    <Download size={18} aria-hidden="true" />
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    className="icon-button chat-file-download"
+                    aria-label="Получить ссылку"
+                    title="Получить ссылку на скачивание"
+                    onClick={() => void prepareDownload(file)}
+                  >
+                    <Download size={18} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            ))}
+          <footer
+            className={
+              personal ? "chat-personal-message-meta" : "chat-message-meta"
+            }
+          >
+            {personal && message.pinned && !message.deletedAt && (
+              <span aria-label="Закреплено" title="Закреплено">
+                <Pin size={13} aria-hidden="true" />
+              </span>
+            )}
+            {message.version > 1 && !message.deletedAt && !message.call && (
+              <span>изменено</span>
+            )}
+            <time
+              dateTime={message.createdAt}
+              title={formatDate(message.createdAt)}
+            >
+              {chatTime(message.createdAt)}
+            </time>
+            {own && !message.deletedAt && (
+              <span
+                className="chat-sent-status"
+                title="Отправлено"
+                aria-label="Отправлено"
+              >
+                <Check size={13} aria-hidden="true" />
+              </span>
+            )}
+          </footer>
+        </div>
+      </div>
+      {selecting && eligible && (
+        <label className="chat-message-select">
+          <input
+            type="checkbox"
+            checked={selected}
+            disabled={removingSelection}
+            aria-label={`Выбрать сообщение от ${message.senderName}: ${message.text || "Вложение"}`}
+            onChange={() => toggleSelected(message.id)}
+          />
+          <span aria-hidden="true">
+            <Check size={15} />
+          </span>
+        </label>
+      )}
+      {visible &&
+        !selecting &&
+        !message.deletedAt &&
+        !message.call &&
+        (!readOnly || mayBookmark || canForward || !!message.text) && (
+          <div className="chat-message-tools">
+            <ChatMessageActions
+              message={message}
+              own={own}
+              actions={[
+                ...(!readOnly
+                  ? [
+                      {
+                        label: "Ответить",
+                        icon: <Reply size={19} aria-hidden="true" />,
+                        disabled: sending,
+                        returnFocus: controls.focusComposer,
+                        run: () => controls.reply(message),
+                      },
+                    ]
+                  : []),
+                ...(message.text
+                  ? [
+                      {
+                        label: "Копировать",
+                        icon: <Copy size={19} aria-hidden="true" />,
+                        run: () => void copyMessage(message.text),
+                      },
+                    ]
+                  : []),
+                ...(canForward
+                  ? [
+                      {
+                        label: "Переслать",
+                        icon: <ArrowRight size={19} aria-hidden="true" />,
+                        run: () => controls.forward(message),
+                      },
+                    ]
+                  : []),
+                ...(eligible
+                  ? [
+                      {
+                        label: "Выбрать",
+                        icon: <CircleCheck size={19} aria-hidden="true" />,
+                        run: () => controls.select(message),
+                      },
+                    ]
+                  : []),
+                ...(personal && canForward && !readOnly
+                  ? [
+                      {
+                        label: message.pinned ? "Открепить" : "Закрепить",
+                        icon: message.pinned ? (
+                          <PinOff size={19} aria-hidden="true" />
+                        ) : (
+                          <Pin size={19} aria-hidden="true" />
+                        ),
+                        pressed: !!message.pinned,
+                        disabled: pinning,
+                        run: () =>
+                          pinMessage({
+                            messageId: message.id,
+                            pinned: !message.pinned,
+                          }),
+                      },
+                    ]
+                  : []),
+                ...(mayBookmark
+                  ? [
+                      {
+                        label: message.important
+                          ? "Убрать из важных"
+                          : "В важные",
+                        icon: (
+                          <Star
+                            size={19}
+                            aria-hidden="true"
+                            fill={message.important ? "currentColor" : "none"}
+                          />
+                        ),
+                        pressed: !!message.important,
+                        disabled: bookmarking,
+                        run: () =>
+                          bookmarkMessage({
+                            messageId: message.id,
+                            important: !message.important,
+                          }),
+                      },
+                    ]
+                  : []),
+                ...(!readOnly && own && !message.forwardedFrom
+                  ? [
+                      {
+                        label: "Изменить",
+                        icon: <Pencil size={19} aria-hidden="true" />,
+                        run: () => controls.edit(message),
+                      },
+                    ]
+                  : []),
+                ...(canDelete
+                  ? [
+                      {
+                        label: "Удалить",
+                        icon: <Trash2 size={19} aria-hidden="true" />,
+                        danger: true,
+                        run: () => controls.remove(message),
+                      },
+                    ]
+                  : []),
+              ]}
+            />
+          </div>
+        )}
+    </article>
+  );
+});

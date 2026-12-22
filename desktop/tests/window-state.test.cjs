@@ -36,3 +36,24 @@ test('saved geometry and explicit toggles survive restart, malformed state uses 
     assert.equal(new DesktopLocalState(directory).windowState(),null);
   } finally {fs.rmSync(directory,{recursive:true,force:true});}
 });
+
+test('Unicode profile keeps its prior settings through a busy destination and recovers after unlock', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'MeetSpace Профиль 田 '));
+  try {
+    const filename = path.join(directory, 'desktop-state.json');
+    const state = new DesktopLocalState(directory);
+    const saved = state.updatePreferences({ closeToTray: true });
+    const rename = fs.renameSync;
+    const lock = t.mock.method(fs, 'renameSync', (source, target) => {
+      if (target === filename) throw Object.assign(new Error('file in use'), { code: 'EBUSY' });
+      return rename(source, target);
+    });
+    assert.throws(() => state.updatePreferences({ nativeNotifications: false }), /preferences_unavailable/);
+    assert.deepEqual(state.getPreferences(), saved);
+    assert.deepEqual(new DesktopLocalState(directory).getPreferences(), saved);
+    assert.deepEqual(fs.readdirSync(directory), ['desktop-state.json']);
+    lock.mock.restore();
+    state.updatePreferences({ nativeNotifications: false });
+    assert.equal(new DesktopLocalState(directory).getPreferences().nativeNotifications, false);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});

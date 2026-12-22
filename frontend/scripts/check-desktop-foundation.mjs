@@ -1357,6 +1357,127 @@ await test("aborting a not-yet-opened native socket never dispatches an open", a
   assert.equal(fixture.listeners.size, 0);
 });
 
+await test("desktop discards stale 204 and public responses when the account changes", async () => {
+  const { api, configureAuth } = await compileModule("src/api.ts", true);
+  transportFixture({
+    http: async ({ method }) =>
+      method === "DELETE"
+        ? { status: 204, headers: {} }
+        : { status: 200, headers: {}, body: { items: [] } },
+  });
+  for (const request of [() => api.deleteAccount("fixture"), api.accounts]) {
+    configureAuth("old-marker");
+    const pending = request();
+    configureAuth(null);
+    configureAuth("new-marker");
+    await assert.rejects(pending, { status: 409 });
+  }
+  assert.equal(await api.deleteAccount("fixture"), undefined);
+  assert.deepEqual(await api.accounts(), { items: [] });
+});
+
+await test("late account deletion cleanup cannot switch or log out a newer session", async () => {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { QueryClient, QueryClientProvider } =
+    await import("@tanstack/react-query");
+  const server = await createServer({
+    root: frontendRoot,
+    configFile: false,
+    define: { __DESKTOP_BUILD__: true },
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    logLevel: "silent",
+  });
+  try {
+    const { AuthProvider, useAuth } =
+      await server.ssrLoadModule("/src/auth.tsx");
+    const { getAccessToken, configureAuth } =
+      await server.ssrLoadModule("/src/api.ts");
+    const { setDesktopServer } = await server.ssrLoadModule(
+      "/src/platform/urls.ts",
+    );
+    installBrowserStores();
+    // Run the real provider's actions without a DOM, timers or a live backend.
+    let auth;
+    function Reader() {
+      auth = useAuth();
+      return null;
+    }
+    renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: new QueryClient() },
+        createElement(AuthProvider, null, createElement(Reader)),
+      ),
+    );
+    for (const outcome of [
+      "success",
+      "failure",
+      "server-change",
+      "fallback",
+      "normal",
+    ]) {
+      const listing = Promise.withResolvers();
+      const response = Promise.withResolvers();
+      const requests = [];
+      transportFixture({
+        http: async ({ path }) => {
+          requests.push(path);
+          if (path.endsWith("/accounts/list")) {
+            listing.resolve();
+            return response.promise;
+          }
+          return {
+            status: 200,
+            headers: {},
+            body: {
+              accessToken: "desktop-session:" + crypto.randomUUID(),
+              user: { id: crypto.randomUUID() },
+              expiresIn: 600,
+            },
+          };
+        },
+      });
+      await auth.login("first@example.invalid", "fixture");
+      const deletion = auth.deleteAccount("fixture");
+      await listing.promise;
+      if (outcome === "server-change") {
+        configureAuth(null);
+        setDesktopServer({
+          id: "another-profile",
+          origin: "https://next.invalid",
+        });
+      } else if (outcome === "success" || outcome === "failure") {
+        await auth.login("second@example.invalid", "fixture");
+      }
+      const current = getAccessToken();
+      requests.length = 0;
+      if (outcome === "success" || outcome === "normal")
+        response.resolve({
+          status: 200,
+          headers: {},
+          body: { items: [{ id: crypto.randomUUID() }] },
+        });
+      else response.reject(new Error("network unavailable"));
+      if (outcome === "fallback" || outcome === "normal") {
+        await deletion;
+        assert.deepEqual(requests, [
+          outcome === "normal"
+            ? "/api/v1/auth/accounts/switch"
+            : "/api/v1/auth/logout",
+        ]);
+        continue;
+      }
+      await assert.rejects(deletion, { status: 409 });
+      assert.deepEqual(requests, []);
+      assert.equal(getAccessToken(), current);
+    }
+  } finally {
+    await server.close();
+  }
+});
+
 await test("shared desktop API routes REST/upload through native transport and preserves private recovery", async () => {
   const apiModule = await compileModule("src/api.ts", true);
   let recovered = 0;
@@ -1516,4 +1637,127 @@ await test("notification preferences preserve absent and explicit summary withou
     { status: 502 },
   );
   assert.equal(requests.length, count);
+});
+
+await test("discarded login queries and mutations cannot re-arm GC timers after their last observer leaves", async (t) => {
+  const { QueryClient, QueryObserver, MutationObserver } =
+    await import("@tanstack/react-query");
+  const { clearSessionCache } = await compileModule(
+    "src/sessionCache.ts",
+    true,
+  );
+  const timers = new Set();
+  const schedule = globalThis.setTimeout;
+  const cancel = globalThis.clearTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    const timer = schedule(fn, ms, ...args);
+    if (ms === 300000) {
+      timers.add(timer);
+      timer.unref();
+    }
+    return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", (timer) => {
+    timers.delete(timer);
+    cancel(timer);
+  });
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { gcTime: 300000, retry: false },
+      mutations: { gcTime: 300000 },
+    },
+  });
+  const key = ["identity-scoped-data"];
+  client.setQueryData(key, "old");
+  const observer = new QueryObserver(client, { queryKey: key, enabled: false });
+  const detach = observer.subscribe(() => {});
+  const late = Promise.withResolvers();
+  const pending = client
+    .fetchQuery({ queryKey: ["in-flight"], queryFn: () => late.promise })
+    .catch(() => undefined);
+  const mutation = new MutationObserver(client, {
+    mutationFn: async () => "sent",
+  });
+  const leave = mutation.subscribe(() => {});
+  await mutation.mutate();
+  await client
+    .getMutationCache()
+    .build(client, { mutationFn: async () => "done" })
+    .execute();
+  assert.ok(timers.size > 0);
+  clearSessionCache(client);
+  assert.equal(client.getQueryCache().getAll().length, 0);
+  assert.equal(client.getMutationCache().getAll().length, 0);
+  assert.equal(timers.size, 0);
+  client.setQueryData(key, "new");
+  detach();
+  leave();
+  late.resolve("old");
+  await pending;
+  assert.equal(
+    timers.size,
+    1,
+    "only the new account's normal GC timeout should remain",
+  );
+  assert.equal(client.getQueryData(key), "new");
+  assert.equal(client.getQueryData(["in-flight"]), undefined);
+  assert.equal(client.getQueryCache().find({ queryKey: key }).gcTime, 300000);
+  clearSessionCache(client);
+  assert.equal(timers.size, 0);
+});
+
+await test("socket error closes the bridge once even if onerror closes synchronously", async () => {
+  const fixture = transportFixture();
+  const socket = new transport.DesktopSocket({ kind: "account" });
+  const closed = [];
+  socket.onerror = () => socket.close();
+  socket.onclose = (event) => closed.push(event.code);
+  await Promise.resolve();
+  const { id } = fixture.opened[0];
+  fixture.emit({ kind: "socket", id, type: "error" });
+  fixture.emit({ kind: "socket", id, type: "close", code: 1006 });
+  assert.deepEqual(fixture.cancelled, [id]);
+  assert.deepEqual(closed, [1006]);
+  assert.equal(fixture.listeners.size, 0);
+});
+
+await test("native SSE expiry clears the current session without another refresh", async () => {
+  const { api, configureAuth } = await compileModule("src/api.ts", true);
+  const fixture = transportFixture();
+  let renewals = 0;
+  let expired = 0;
+  configureAuth(
+    "marker",
+    () => {
+      renewals++;
+      return false;
+    },
+    () => expired++,
+  );
+  const response = api.notificationEvents(new AbortController().signal);
+  const { id } = fixture.opened[0];
+  fixture.emit({
+    kind: "stream",
+    type: "headers",
+    id,
+    status: 401,
+    headers: { "x-meetspace-auth-recovery": "expired" },
+  });
+  fixture.emit({ kind: "stream", type: "end", id });
+  await assert.rejects(response, { status: 401 });
+  assert.deepEqual([renewals, expired, fixture.listeners.size], [0, 1, 0]);
+});
+
+await test("rejected native ticket is a policy close, not a dropped connection", async () => {
+  const fixture = transportFixture({
+    openSocket: async () => {
+      throw { code: "authentication_required" };
+    },
+  });
+  const socket = new transport.DesktopSocket({ kind: "account" });
+  const closed = new Promise((resolve) => {
+    socket.onclose = (event) => resolve([event.code, event.reason]);
+  });
+  assert.deepEqual(await closed, [1008, "authentication_required"]);
+  assert.equal(fixture.listeners.size, 0);
 });

@@ -8,7 +8,7 @@ export type SshCredentials = { kind: "password"; password: string } | { kind: "p
 export type OwnedCredentials = { kind: "password"; password: Buffer } | { kind: "privateKey"; privateKey: Buffer; passphrase: Buffer };
 export type SshAction = "discover" | "acceptHostKey" | "preflight" | "plan" | "apply" | "status" | "cancel" | "resume" | "detach" | "forget";
 export interface PreflightCheck { id: string; title: string; level: "pass" | "warn" | "blocked" | "unknown"; detail: string }
-export interface PreflightReport { domain: string; publicIpv4?: string; ready: boolean; checks: PreflightCheck[]; checkedAt: string }
+export interface PreflightReport { domain: string; tlsMode: "letsencrypt" | "custom"; publicIpv4?: string; ready: boolean; checks: PreflightCheck[]; checkedAt: string }
 export type PublicInstallPlan = Omit<InstallPlan, "json">;
 export interface SshInstallerState {
   busy: boolean;
@@ -17,7 +17,7 @@ export interface SshInstallerState {
   identity?: { fingerprint: string; algorithm: string; previousFingerprint?: string; changed: boolean; trusted: boolean };
   preflight?: PreflightReport;
   plan?: PublicInstallPlan;
-  ticket?: { jobId: string; domain: string; host: string; port: number; user: string; planHash: string };
+  ticket?: { jobId: string; domain: string; publicOrigin: string; host: string; port: number; user: string; planHash: string };
   status?: InstallStatus;
   error?: { code: string; message: string };
   hasCredentials: boolean;

@@ -1,14 +1,24 @@
 import "./session-recovery.css";
 import { DesktopServerButton } from "./components/desktop/DesktopSessionGate";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect } from "react";
+import {
+  clearMediaEntries,
+  discardMediaEntry,
+  retainMediaEntriesFor,
+} from "./prejoinDevices";
+import { subscribeCaptureRelease } from "./platform/captureLifecycle";
 import { Navigate, Outlet, Route, Routes, useLocation } from "react-router";
 import { useAuth } from "./auth";
 import { Brand, Button, ErrorNotice, Loading } from "./components/ui";
-import { Layout } from "./components/Layout";
 import { Landing } from "./pages/Landing";
 import { AuthPage, RegistrationSuccess } from "./pages/AuthPages";
 import { Link } from "react-router";
 import { CalendarCallback } from "./components/IntegrationsSettings";
+
+// Only authenticated routes need the workspace and its direct-call media stack.
+const Layout = lazy(() =>
+  import("./components/Layout").then((module) => ({ default: module.Layout })),
+);
 
 const PersonalPage = lazy(() =>
   import("./pages/PersonalPage").then((module) => ({
@@ -194,6 +204,22 @@ function NotFound() {
  * @returns JSX-представление компонента для текущих свойств и состояния.
  */
 export function App() {
+  // The pending prejoin can outlive its page while admission is still pending.
+  const owner = useAuth().user?.id;
+  const roomId = /^\/(?:meetings|conferences)\/([^/]+)\/?$/.exec(
+    useLocation().pathname,
+  )?.[1];
+  useLayoutEffect(() => {
+    if (roomId) return () => discardMediaEntry(roomId);
+  }, [roomId]);
+  useLayoutEffect(() => retainMediaEntriesFor(owner), [owner]);
+  useEffect(() => {
+    const unsubscribe = subscribeCaptureRelease(clearMediaEntries);
+    return () => {
+      unsubscribe();
+      clearMediaEntries();
+    };
+  }, []);
   return (
     <Routes>
       <Route path="/" element={<Landing />} />
@@ -219,7 +245,19 @@ export function App() {
         element={<CalendarCallback />}
       />
       <Route element={<Protected />}>
-        <Route element={<Layout />}>
+        <Route
+          element={
+            <Suspense
+              fallback={
+                <div className="page-center">
+                  <Loading />
+                </div>
+              }
+            >
+              <Layout />
+            </Suspense>
+          }
+        >
           <Route path="/app" element={<Dashboard />} />
           <Route path="/folders" element={<FoldersPage />} />
           <Route path="/folders/:id" element={<FoldersPage />} />

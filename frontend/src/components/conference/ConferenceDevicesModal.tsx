@@ -40,18 +40,19 @@ export function ConferenceDevicesModal({
   }, [userId]);
   useEffect(() => {
     mounted.current = true;
-    let active = true;
+    let revision = 0;
     const refresh = async () => {
+      const expected = ++revision;
       try {
         const result = await navigator.mediaDevices?.enumerateDevices();
-        if (active) {
+        if (revision === expected) {
           setDevices(result || []);
           setError(
             result ? "" : "Браузер не предоставляет доступ к устройствам.",
           );
         }
       } catch {
-        if (active)
+        if (revision === expected)
           setError(
             "Не удалось получить устройства. Проверьте разрешения браузера.",
           );
@@ -60,7 +61,7 @@ export function ConferenceDevicesModal({
     void refresh();
     navigator.mediaDevices?.addEventListener?.("devicechange", refresh);
     return () => {
-      active = false;
+      revision++;
       mounted.current = false;
       navigator.mediaDevices?.removeEventListener?.("devicechange", refresh);
       stopTone.current?.();

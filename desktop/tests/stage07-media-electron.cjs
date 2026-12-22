@@ -437,14 +437,10 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     await js("window.__stage07.teardown(); void 0");
     await delay(100);
     const identityTimers = await js("window.__stage07.metrics().timers");
-    // QueryClient.clear during keyed identity teardown can leave detached
-    // observers' default five-minute GC timeouts. Record that bounded retention
-    // separately; the comparable lifecycle teardown above must have zero timers.
-    assert.ok(identityTimers.length <= 6);
-    assert.ok(
-      identityTimers.every(
-        (timer) => timer.type === "timeout" && timer.ms === 300000,
-      ),
+    assert.deepEqual(
+      identityTimers,
+      [],
+      "removing the previous account must not leave detached query GC timers",
     );
     routeRegression.identityTeardownPendingQueryGcTimers =
       identityTimers.length;

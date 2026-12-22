@@ -191,9 +191,9 @@ test("invalid server metadata is rejected before a profile is saved", async (t) 
   assert.equal(c.broker.serversState().items.length, 2);
 });
 
-test("official 0.4.0 source and stable releases pass the same HTTPS/API checks and can be selected and authenticated", async (t) => {
+test("official installer source, ready images and stable releases pass the same HTTPS/API checks and can be selected and authenticated", async (t) => {
   const c = await context(t);
-  for (const version of ["v0.4.0-source.a7d037ea9c22", "0.4.0", "v0.4.0", "v1.2.3"]) {
+  for (const version of ["v0.4.0-source.a7d037ea9c22", "0.4.0", "v0.4.0", "v0.6.1", "0.6.2-source.6d91abb16a49", "v0.6.2-prebuilt.20261108.1", "v1.2.3"]) {
     const server = await createFixture({ name: `supported-${version}`, certificates, version });
     t.after(() => server.close());
     const checked = await c.broker.probeServer(server.origin);
@@ -210,9 +210,9 @@ test("official 0.4.0 source and stable releases pass the same HTTPS/API checks a
   }
 });
 
-test("0.4.0 compatibility does not admit unsupported versions or bypass API authentication and TLS validation", async (t) => {
+test("installer compatibility does not admit unsupported versions or bypass API authentication and TLS validation", async (t) => {
   const c = await context(t);
-  for (const version of ["0.3.3", "0.4.1", "0.40.0", "2.0.0", "v0.4.0garbage", "v0.4.0-", "0.4.0/invalid", "1.0"]) {
+  for (const version of ["0.3.3", "0.4.1", "0.40.0", "0.6.20", "0.6.2garbage", "2.0.0", "v0.4.0garbage", "v0.4.0-", "0.4.0/invalid", "1.0"]) {
     const server = await createFixture({ name: "unsupported", certificates, version });
     try {
       await assert.rejects(c.broker.addServer({ origin: server.origin }), /incompatible_server/);
@@ -296,4 +296,36 @@ test("public provider discovery and password recovery work without exposing sess
   assert.equal(recovery.headers.cookie, undefined);
   assert.equal(recovery.headers.authorization, undefined);
   await assert.rejects(c.http("POST","/auth/providers",{}), /operation_not_allowed/);
+});
+
+test("HTTPS recovery: one POST on the wire, next user action uses the renewed credentials", async t => {
+  const c = await context(t);
+  const marker = await c.login(c.alpha);
+  c.alpha.controls.rejectTokenOnce = true;
+  const response = await c.http("POST", "/conferences", { title: "fixture" }, marker);
+  assert.equal(c.alpha.requests.filter(r => r.method === "POST" && r.path === "/api/v1/conferences").length, 1);
+  assert.equal(response.status, 401);
+  assert.equal(response.headers["x-meetspace-auth-recovery"], "attempted");
+  assert.equal((await c.http("GET", "/conferences", undefined, marker)).status, 200);
+  assert.equal(c.alpha.requests.filter(r => r.path === "/api/v1/auth/refresh").length, 1);
+});
+
+test("HTTPS recovery: simultaneous reads, WSS ticket and SSE restore once on an expired token", async t => {
+  const c = await context(t);
+  const token = await c.login(c.alpha);
+  c.alpha.tokens.clear();
+  const reads = Array.from({ length: 8 }, () => c.http("GET", "/conferences", undefined, token));
+  await Promise.all([
+    c.broker.streamOpen({ id: "events-reauth", token }),
+    c.broker.socketOpen({ id: "socket-reauth", kind: "account", token }),
+    ...reads,
+  ]);
+  assert.ok((await Promise.all(reads)).every(r => r.status === 200));
+  await until(() => c.events.some(e => e.id === "events-reauth" && e.type === "headers") &&
+    c.events.some(e => e.id === "socket-reauth" && e.type === "open"), "both subscriptions restored");
+  assert.equal(c.alpha.requests.filter(r => r.path === "/api/v1/auth/refresh").length, 1);
+  assert.equal(c.alpha.sockets.size, 1);
+  assert.equal(c.alpha.streams.size, 1);
+  c.broker.resetConnections();
+  await until(() => !c.alpha.streams.size && !c.alpha.sockets.size, "transport teardown");
 });

@@ -2,38 +2,40 @@ export const INSTALL_PHASES = [
   {
     id: "docker",
     title: "Подготовка Docker",
-    description: "Проверяем и подготавливаем среду для сервисов MeetSpace.",
+    description: "Проверяем Docker и плагины, указанные в плане.",
   },
   {
     id: "source",
     title: "Проверка исходного кода",
-    description: "Загружаем выбранную версию и проверяем её целостность.",
+    description:
+      "Загружаем исходники и сверяем файлы с контрольными суммами из плана.",
   },
   {
     id: "images",
     title: "Сборка компонентов",
     description:
-      "Загружаем и собираем компоненты сервера. Этот этап может занять больше времени, чем остальные.",
+      "Собираем Docker-образы на сервере. Сборка одного образа может занять до часа.",
   },
   {
     id: "configuration",
     title: "Настройка сервера",
-    description: "Подготавливаем настройки, ключи и хранилище MeetSpace.",
+    description: "Создаём конфигурацию, ключи доступа и закрытые тома Docker.",
   },
   {
     id: "dependencies",
-    title: "Запуск базы данных",
-    description: "Запускаем базу данных и вспомогательные сервисы.",
+    title: "База данных, очередь и хранилище",
+    description: "Запускаем PostgreSQL, Redis, RabbitMQ и файловое хранилище.",
   },
   {
     id: "backup",
     title: "Резервная копия",
-    description: "Сохраняем существующие данные перед обновлением.",
+    description:
+      "Перед миграцией сохраняем локальную копию существующей базы данных.",
   },
   {
     id: "migrations",
-    title: "Подготовка базы данных",
-    description: "Применяем изменения, необходимые выбранной версии.",
+    title: "Миграции базы данных",
+    description: "Обновляем структуру базы для выбранной версии MeetSpace.",
   },
   {
     id: "https",
@@ -48,7 +50,8 @@ export const INSTALL_PHASES = [
   {
     id: "readiness",
     title: "Проверка готовности",
-    description: "Проверяем, что сервер и его сервисы готовы к работе.",
+    description:
+      "Проверяем сервисы MeetSpace, HTTPS и авторизацию TURN с сервера.",
   },
 ] as const;
 
@@ -81,6 +84,7 @@ export interface InstallProgress {
 const componentLabels: Readonly<Record<string, string>> = {
   api: "API сервера",
   "media-worker": "обработка записей",
+  "record-worker": "запись встреч",
   worker: "фоновые задачи",
   "product-worker": "уведомления и события",
   "live-worker": "трансляции",
@@ -111,14 +115,15 @@ function phasesForMode(imageMode: "images" | "source") {
       return {
         ...phase,
         title: "Проверка готового выпуска",
-        description: "Проверяем выбранный выпуск и контрольные суммы образов.",
+        description:
+          "Сверяем файлы конфигурации с выбранной версией MeetSpace.",
       };
     if (phase.id === "images")
       return {
         ...phase,
         title: "Загрузка Docker-образов",
         description:
-          "Загружаем, проверяем и подключаем готовые образы выбранного выпуска.",
+          "Проверяем пакет выпуска и импортируем образы для архитектуры сервера.",
       };
     return phase;
   });
@@ -139,7 +144,7 @@ function componentDetail(
     const operations: Readonly<Record<string, string>> = {
       download: "Скачиваем архив готовых Docker-образов",
       verify: "Проверяем целостность и состав Docker-образов",
-      load: "Подключаем проверенные Docker-образы к Docker",
+      load: "Импортируем проверенные образы в Docker",
     };
     if (Object.hasOwn(operations, id)) return operations[id];
   }

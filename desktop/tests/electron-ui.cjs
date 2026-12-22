@@ -54,6 +54,8 @@ const {
       },
     });
     assert.ok(window);
+    // Start in the full desktop layout, independent of the test display.
+    window.setContentSize(1280, 900);
     const navigationEvents = [];
     window.webContents.on("did-start-loading", () =>
       navigationEvents.push({

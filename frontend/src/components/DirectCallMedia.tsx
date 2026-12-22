@@ -5,6 +5,7 @@ import {
   Phone,
   MicOff,
   MonitorUp,
+  Network,
   RefreshCw,
   PhoneOff,
   Settings,
@@ -13,7 +14,7 @@ import {
 } from "lucide-react";
 import type { DirectCall } from "../types";
 import { useRealtime } from "../realtime";
-import { useMedia } from "../useMedia";
+import { useMedia, useMediaAutoStart } from "../useMedia";
 import {
   readDevicePreferences,
   subscribeDevicePreferences,
@@ -57,7 +58,6 @@ export function DirectCallMedia({
   );
   const [online, setOnline] = useState(() => navigator.onLine);
   const [now, setNow] = useState(Date.now);
-  const started = useRef("");
   const body = useRef<HTMLDivElement>(null);
   const desired = useRef({ ...initialDevices });
   const peer = call.caller.id === userId ? call.callee : call.caller;
@@ -75,12 +75,9 @@ export function DirectCallMedia({
       window.clearInterval(timer);
     };
   }, []);
-  useEffect(() => {
-    const connectionId = live.state?.connectionId;
-    if (!connectionId || started.current === connectionId) return;
-    started.current = connectionId;
+  useMediaAutoStart(call.conferenceId!, live.state?.connectionId, () => {
     media.start(true, { ...preferences, ...desired.current });
-  }, [live.state?.connectionId]);
+  });
   useEffect(() => {
     if (media.running) media.configure(preferences);
   }, [
@@ -122,6 +119,10 @@ export function DirectCallMedia({
     media.view.controlBusy ||
     !media.view.mediaPeerId ||
     connectionProblem;
+  const microphoneDisabled =
+    busy && !(media.view.recoveringRelay && media.view.microphoneEnabled);
+  const cameraDisabled =
+    busy && !(media.view.recoveringRelay && media.view.cameraEnabled);
   const peerPresence = live.state?.participants.find(
     (person) => person.userId === peer.id,
   );
@@ -169,20 +170,32 @@ export function DirectCallMedia({
   const elapsed = `${Math.floor(seconds / 60)
     .toString()
     .padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
+  function toggleInput(kind: "microphone" | "camera") {
+    const field = kind === "microphone" ? "microphoneEnabled" : "cameraEnabled";
+    const wasEnabled = media.view[field];
+    // Revocation is immediate, including if signalling drops mid-operation.
+    // Only the confirmed device state above may restore permission to start.
+    if (wasEnabled) desired.current[field] = false;
+    void media[kind](!wasEnabled);
+  }
   useEffect(() => {
     const dialog = body.current?.closest('[role="dialog"]');
     if (!dialog) return;
     const handle = (event: Event) => {
       const key = meetingShortcut(event as KeyboardEvent, ["m", "v"], dialog);
-      if (!busy && key) {
+      if (key && !(key === "m" ? microphoneDisabled : cameraDisabled)) {
         event.preventDefault();
-        if (key === "m") void media.microphone(!media.view.microphoneEnabled);
-        else void media.camera(!media.view.cameraEnabled);
+        toggleInput(key === "m" ? "microphone" : "camera");
       }
     };
     dialog.addEventListener("keydown", handle);
     return () => dialog.removeEventListener("keydown", handle);
-  }, [busy, media.view.microphoneEnabled, media.view.cameraEnabled]);
+  }, [
+    microphoneDisabled,
+    cameraDisabled,
+    media.view.microphoneEnabled,
+    media.view.cameraEnabled,
+  ]);
   const status = !online
     ? "Нет подключения к сети"
     : connectionProblem
@@ -321,7 +334,7 @@ export function DirectCallMedia({
         <button
           type="button"
           className="direct-call-control"
-          disabled={busy}
+          disabled={microphoneDisabled}
           aria-pressed={media.view.microphoneEnabled}
           aria-label={
             media.view.microphoneEnabled
@@ -329,7 +342,7 @@ export function DirectCallMedia({
               : "Включить микрофон"
           }
           title="Микрофон"
-          onClick={() => void media.microphone(!media.view.microphoneEnabled)}
+          onClick={() => toggleInput("microphone")}
         >
           <span
             className="media-tile-microphone"
@@ -344,13 +357,13 @@ export function DirectCallMedia({
         <button
           type="button"
           className="direct-call-control"
-          disabled={busy}
+          disabled={cameraDisabled}
           aria-pressed={media.view.cameraEnabled}
           aria-label={
             media.view.cameraEnabled ? "Выключить камеру" : "Включить камеру"
           }
           title="Камера"
-          onClick={() => void media.camera(!media.view.cameraEnabled)}
+          onClick={() => toggleInput("camera")}
         >
           {media.view.cameraEnabled ? <Video /> : <VideoOff />}
           <span className="direct-call-control-caption" aria-hidden="true">
@@ -391,6 +404,21 @@ export function DirectCallMedia({
             <RefreshCw />
             <span className="direct-call-control-caption" aria-hidden="true">
               Сменить источник
+            </span>
+          </button>
+        )}
+        {media.view.canUseRelay && (
+          <button
+            type="button"
+            className="direct-call-control"
+            disabled={!online || pending || media.view.controlBusy}
+            aria-label="Переподключиться через TURN"
+            title="При потере звука или видео переподключиться через TURN"
+            onClick={media.switchToRelay}
+          >
+            <Network />
+            <span className="direct-call-control-caption" aria-hidden="true">
+              Через TURN
             </span>
           </button>
         )}

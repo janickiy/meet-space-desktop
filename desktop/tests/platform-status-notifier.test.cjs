@@ -43,6 +43,47 @@ test("busctl method scalars and flat property arrays are decoded without shell p
   assert.equal(value.calls.filter(args => args[4] === "GetConnectionUnixProcessID").length, 1);
   assert.equal(value.calls.find(args => args[4] === "GetConnectionUnixProcessID").at(-1), ":1.88");
 });
+function disappearingItem(options, checkOwner) {
+  const { query } = bus({ items: { type: "as", data: [
+    ":1.77/First", ":1.77/Second", ":1.88/StatusNotifierItem",
+  ] }, ...options });
+  const lookups = [];
+  return { lookups, query: async (args, signal) => {
+    if (args[4] === "GetConnectionUnixProcessID") {
+      lookups.push(args.at(-1));
+      if (args.at(-1) === ":1.77") throw new Error("tray_unavailable");
+    }
+    if (args[4] === "NameHasOwner") {
+      lookups.push("owner:" + args.at(-1));
+      return checkOwner(signal);
+    }
+    return query(args);
+  } };
+}
+test("GNOME and KDE ignore a vanished foreign item only after D-Bus confirms its owner is gone", async () => {
+  for (const host of [{}, { gnomeOwner: null, hostNames: ["org.kde.StatusNotifierHost-456"] }]) {
+    for (const pid of [321, 987]) {
+      const { query, lookups } = disappearingItem({ ...host, pid }, () => ({ type: "b", data: [false] }));
+      assert.equal(await statusNotifierRegistered(query, 321, new AbortController().signal), pid === 321);
+      assert.deepEqual(lookups, [":1.77", "owner::1.77", ":1.88"]);
+    }
+  }
+});
+test("PID lookup failure remains fatal for a live item, invalid reply, transport loss or cancellation", async () => {
+  for (const reply of [{ type: "b", data: [true] }, { type: "s", data: [false] }, null, "abort"]) {
+    const controller = new AbortController();
+    const { query, lookups } = disappearingItem({}, signal => {
+      if (reply === null) throw new Error("tray_unavailable");
+      if (reply !== "abort") return reply;
+      assert.equal(signal, controller.signal);
+      controller.abort();
+      return { type: "b", data: [false] };
+    });
+    assert.equal(await statusNotifierRegistered(query, 321, controller.signal), false);
+    assert.deepEqual(lookups, [":1.77", "owner::1.77"]);
+    assert.equal(controller.signal.aborted, reply === "abort");
+  }
+});
 test("malformed, oversized and foreign property replies fail closed", async () => {
   for (const options of [{ host: { type: "s", data: "true" } }, { items: { type: "as", data: [[":1.88/StatusNotifierItem"]] } },
     { items: { type: "as", data: Array(65).fill(":1.88/StatusNotifierItem") } }, { items: { type: "as", data: ["$(touch /tmp/nope)"] } },
@@ -76,20 +117,41 @@ test("KDE watcher true property is insufficient after the real panel host disapp
   assert.equal(await statusNotifierRegistered(bus({ gnomeOwner: null, hostNames,
     hostOwner: () => ++hostReads === 1 ? ":1.50" : ":1.51" }).query, 321, new AbortController().signal), false);
 });
-test("monitor publishes registration/loss and stops its own polling and late replies", async () => {
-  let owned = true, queries = 0;
+// The monitor unrefs its timers. Keep a bounded, referenced deadline for each
+// expected transition instead of relying on the test and polling timers' order.
+function transitions() {
   const changes = [];
+  let next = Promise.withResolvers();
+  return {
+    changes,
+    publish(value) {
+      changes.push(value);
+      next.resolve(value);
+      next = Promise.withResolvers();
+    },
+    async expect(value) {
+      const event = next;
+      const timer = setTimeout(() => event.reject(new Error("Missing tray transition to " + value)), 3000);
+      try { assert.equal(await event.promise, value); }
+      finally { clearTimeout(timer); }
+    },
+  };
+}
+test("monitor publishes registration/loss and stops its own polling and late replies", async t => {
+  let owned = true, queries = 0;
+  const events = transitions();
   const monitor = new LinuxStatusNotifierMonitor({ pid: 321, intervalMs: 5, query: async args => {
     queries++; return bus(owned ? {} : { error: true }).query(args);
   } });
   assert.equal(monitor.available(), false);
-  monitor.start(value => changes.push(value));
-  await pause(10);
+  t.after(() => monitor.dispose());
+  monitor.start(events.publish);
+  await events.expect(true);
   assert.equal(monitor.available(), true);
   owned = false;
-  await pause(15);
+  await events.expect(false);
   assert.equal(monitor.available(), false);
-  assert.deepEqual(changes, [true, false]);
+  assert.deepEqual(events.changes, [true, false]);
   monitor.dispose();
   const stopped = queries;
   await pause(15);
@@ -102,23 +164,25 @@ test("monitor publishes registration/loss and stops its own polling and late rep
   assert.equal(delayed.available(), false);
 });
 
-test("a hanging probe cannot strand availability, a late grant is ignored, and callback errors do not stop recovery", async () => {
+test("a hanging probe cannot strand availability, a late grant is ignored, and callback errors do not stop recovery", async t => {
   let hang = false, late;
-  const changes = [];
+  const events = transitions();
   const monitor = new LinuxStatusNotifierMonitor({ pid: 321, intervalMs: 5, deadlineMs: 8,
     query: args => hang ? new Promise(resolve => { late = resolve; }) : bus().query(args) });
-  monitor.start(value => { changes.push(value); if (value) throw new Error("menu was closing"); });
-  await pause(2);
+  t.after(() => monitor.dispose());
+  monitor.start(value => { events.publish(value); if (value) throw new Error("menu was closing"); });
+  await events.expect(true);
   assert.equal(monitor.available(), true);
   hang = true;
-  await pause(17);
+  await events.expect(false);
   assert.equal(monitor.available(), false, "hard monitor deadline publishes loss even for a query ignoring abort");
-  assert.deepEqual(changes.slice(0, 2), [true, false]);
+  assert.deepEqual(events.changes, [true, false]);
   const pending = late;
   hang = false;
   pending({ type: "s", data: [":1.20"] });
-  await pause(25);
+  await events.expect(true);
   assert.equal(monitor.available(), true, "a fresh independent probe recovers after callback failure");
+  assert.deepEqual(events.changes, [true, false, true]);
   monitor.dispose();
   assert.equal(monitor.available(), false);
 });

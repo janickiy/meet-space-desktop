@@ -91,6 +91,7 @@ export interface RemoteMedia {
  *   - active — поле или операция этого контракта.
  *   - status — HTTP-статус либо состояние встречи.
  *   - localStream — поле или операция этого контракта.
+ *   - canUseRelay — разрешён ручной переход на предоставленный сервером TURN.
  *   - localScreen — поле или операция этого контракта.
  *   - microphoneEnabled — признак включённого микрофона.
  *   - cameraEnabled — признак включённой камеры.
@@ -105,6 +106,8 @@ export interface RemoteMedia {
  *   - error — пойманная ошибка API или сети.
  */
 export interface MediaView {
+  canUseRelay: boolean;
+  recoveringRelay: boolean;
   active: boolean;
   status: string;
   localStream: MediaStream | null;
@@ -144,6 +147,8 @@ const uuid =
  * @returns MediaView — новое исходное состояние без активного подключения.
  */
 const initial = (): MediaView => ({
+  canUseRelay: false,
+  recoveringRelay: false,
   active: false,
   status: "Камера и микрофон выключены",
   localStream: null,
@@ -313,7 +318,8 @@ export class ConferenceMediaClient {
   // Tracks returned by capture belong to us even while replaceTrack is pending.
   private pendingCapture = new Map<MediaStreamTrack, MediaSource>();
   private screenRevision = 0;
-  private screenAudioRevision = 0;
+  // Unblocking an input must not revive consent requested before a revocation.
+  private inputRevision = { microphone: 0, camera: 0 };
   private policy: MediaPolicy = {};
   private capture = videoCapture(undefined);
   private sources = new Map<
@@ -334,6 +340,7 @@ export class ConferenceMediaClient {
   private configuredInputs = new Map<MediaSource, string>();
   private answeredLocalRevision = -1;
   private joinedRequest = "";
+  private acceptedPeerId = "";
   private negotiation: {
     id: string;
     request: string;
@@ -360,6 +367,15 @@ export class ConferenceMediaClient {
   private queue = Promise.resolve();
   private timer?: ReturnType<typeof setTimeout>;
   private disconnectedTimer?: ReturnType<typeof setTimeout>;
+  private policyRequest?: AbortController;
+  private relayOnly = false;
+  private usingRelay = false;
+  private turnExpiresAt = 0;
+  private previousLease = 0;
+  private previousPeer = "";
+  private rejoining = false;
+  private verifySubscriptions = false;
+  private subscriptionTimer?: ReturnType<typeof setTimeout>;
 
   /**
    * constructor связывает отправку команд с обработчиком изменения состояния медиа.
@@ -381,6 +397,9 @@ export class ConferenceMediaClient {
      * @returns void — значение не возвращается; функция выполняет описанные действия.
      */ (view: MediaView) => void,
     private platform?: DesktopRuntimeInfo["platform"],
+    private loadIcePolicy?: (
+      signal: AbortSignal,
+    ) => Promise<{ iceTransportPolicy?: RTCIceTransportPolicy }>,
   ) {}
 
   /**
@@ -462,16 +481,11 @@ export class ConferenceMediaClient {
     this.pendingMicrophoneGain?.dispose();
     this.microphoneGain = this.pendingMicrophoneGain = null;
     this.screenRevision++;
-    clearTimeout(this.timer);
-    clearTimeout(this.disconnectedTimer);
-    for (const timer of this.readyRequests.values()) clearTimeout(timer);
-    this.readyRequests.clear();
-    if (this.view.mediaPeerId || this.joinedRequest) {
+    this.policyRequest?.abort();
+    const mediaPeerId = this.view.mediaPeerId || this.acceptedPeerId;
+    if (mediaPeerId || this.joinedRequest) {
       try {
-        this.send(
-          "media.leave",
-          this.view.mediaPeerId ? { mediaPeerId: this.view.mediaPeerId } : {},
-        );
+        this.send("media.leave", mediaPeerId ? { mediaPeerId } : {});
       } catch {
         /* Очистка WS также закрывает медиа-соединение на воркере. */
       }
@@ -483,33 +497,18 @@ export class ConferenceMediaClient {
       ...Array.from(this.sources.values(), (slot) => slot.track).filter(
         (track): track is MediaStreamTrack => !!track,
       ),
-      ...Array.from(this.received.values(), (entry) => entry.track),
-      ...(this.pc?.getReceivers().map((receiver) => receiver.track) || []),
     ]);
-    if (this.pc) {
-      this.pc.onicecandidate = null;
-      this.pc.ontrack = null;
-      this.pc.onconnectionstatechange = null;
-      this.pc.oniceconnectionstatechange = null;
-      this.pc.onsignalingstatechange = null;
-      this.pc.close();
-    }
-    this.pc = null;
-    this.lastStatsCounters = null;
+    this.closePeer();
     for (const track of tracks) {
       track.onended = null;
       track.stop();
     }
     this.local = null;
     this.screen = null;
-    this.sources.clear();
     this.pendingCapture.clear();
-    this.received.clear();
-    this.ownPublished.clear();
-    this.streams.clear();
-    this.remoteICE = [];
-    this.localICE = [];
     this.update({
+      canUseRelay: false,
+      recoveringRelay: false,
       active: false,
       localStream: null,
       localScreen: null,
@@ -522,6 +521,198 @@ export class ConferenceMediaClient {
       connectionState: "closed",
       iceState: "closed",
     });
+  }
+
+  // The media peer belongs to a WS session. Replacing it must never leave the
+  // conference, recapture devices, or reactivate a previously stopped track.
+  private closePeer() {
+    clearTimeout(this.subscriptionTimer);
+    clearTimeout(this.timer);
+    clearTimeout(this.disconnectedTimer);
+    for (const timer of this.readyRequests.values()) clearTimeout(timer);
+    this.readyRequests.clear();
+    const tracks = new Set([
+      ...Array.from(this.received.values(), (entry) => entry.track),
+      ...(this.pc?.getReceivers().map((receiver) => receiver.track) || []),
+    ]);
+    if (this.pc) {
+      this.pc.onicecandidate = null;
+      this.pc.ontrack = null;
+      this.pc.onconnectionstatechange = null;
+      this.pc.oniceconnectionstatechange = null;
+      this.pc.onsignalingstatechange = null;
+      this.pc.close();
+    }
+    this.pc = null;
+    for (const track of tracks) {
+      track.onended = null;
+      track.stop();
+    }
+    this.lastStatsCounters = null;
+    this.sources.clear();
+    this.received.clear();
+    this.ownPublished.clear();
+    this.streams.clear();
+    this.catalog = [];
+    this.catalogRevision = -1;
+    this.answeredRevision = -1;
+    this.answeredLocalRevision = -1;
+    this.localRevision = this.wantedRevision = 0;
+    this.remoteICE = [];
+    this.localICE = [];
+    this.hasSentOffer = this.remoteDescriptionReady = false;
+    this.negotiation = null;
+    this.acceptedPeerId = "";
+    this.usingRelay = false;
+  }
+
+  switchToRelay() {
+    if (this.view.canUseRelay) this.rejoinRelay();
+  }
+
+  private retryExpiredRelay() {
+    if (this.rejoining) return true;
+    if (
+      !this.usingRelay ||
+      !this.turnExpiresAt ||
+      Date.now() < this.turnExpiresAt ||
+      this.turnExpiresAt <= this.previousLease ||
+      navigator.onLine === false
+    )
+      return false;
+    return this.rejoinRelay();
+  }
+
+  // If a publisher leaves between join and the first offer, Pion can report
+  // subscriptions but omit every SSRC from subsequent answers. ICE remains
+  // connected in this case. Only retry a renewed relay once, after a stable
+  // answer and confirmation that no inbound media arrived.
+  private checkRenewedSubscriptions() {
+    clearTimeout(this.subscriptionTimer);
+    const pc = this.pc;
+    const missing = () =>
+      this.verifySubscriptions &&
+      this.pc === pc &&
+      !this.disposed &&
+      !this.rejoining &&
+      !this.negotiation &&
+      !this.readyRequests.size &&
+      navigator.onLine !== false &&
+      pc?.connectionState === "connected" &&
+      pc.signalingState === "stable" &&
+      pc.remoteDescription?.type === "answer" &&
+      !/^a=ssrc:\d+/m.test(pc.remoteDescription.sdp) &&
+      !this.view.remoteStreams.length &&
+      this.catalog.some(
+        (track) =>
+          track.mediaPeerId !== this.view.mediaPeerId &&
+          (track.kind === "audio" || this.receiveVideo),
+      );
+    if (!pc || !missing() || typeof pc.getStats !== "function") return;
+    this.subscriptionTimer = setTimeout(async () => {
+      if (!missing()) return;
+      try {
+        const stats = await pc.getStats();
+        for (const item of stats.values()) {
+          if (item.type === "inbound-rtp" && item.packetsReceived > 0) return;
+        }
+        if (missing()) this.rejoinRelay(true);
+      } catch {
+        // Missing diagnostics alone are not evidence of a broken subscription.
+      }
+    }, 2000);
+  }
+
+  private rejoinRelay(repair = false) {
+    const pc = this.pc;
+    if (
+      !pc ||
+      this.rejoining ||
+      this.disposed ||
+      this.view.controlBusy ||
+      this.pendingCapture.size
+    )
+      return false;
+    this.verifySubscriptions = !repair;
+    this.rejoining = true;
+    this.update({
+      canUseRelay: false,
+      controlBusy: true,
+      recoveringRelay: true,
+    });
+    this.queue = this.queue
+      .then(() => {
+        if (this.disposed || this.pc !== pc) return;
+        this.previousPeer = this.view.mediaPeerId;
+        if (this.usingRelay) this.previousLease = this.turnExpiresAt;
+        this.relayOnly = true;
+        // The pinned SFU watchdog can close a long-lived peer in ICE checking.
+        // Issue an ordered leave/join on the same socket for fresh worker credentials.
+        this.send("media.leave", { mediaPeerId: this.previousPeer });
+        this.closePeer();
+        this.update({
+          mediaPeerId: "",
+          connectionState: "connecting",
+          iceState: "checking",
+          remoteStreams: [],
+          status: "Восстанавливаем медиасвязь…",
+        });
+        this.joinedRequest = this.send("media.join", {});
+        this.deadline(
+          "Не удалось восстановить медиасвязь. Подключитесь снова.",
+        );
+      })
+      .catch(() =>
+        this.fail("Не удалось восстановить медиасвязь. Подключитесь снова."),
+      );
+    return true;
+  }
+
+  // Older signaling controllers omit both iceTransportPolicy and iceExpiresAt.
+  // Read only the policy from the authenticated endpoint, never mix credentials
+  // from that endpoint with URLs supplied by a separate media worker.
+  private async applyIcePolicy(
+    servers: RTCIceServer[],
+    policy: unknown,
+    expires: unknown,
+  ) {
+    const turn = servers.filter((s) =>
+      [s.urls]
+        .flat()
+        .some((url) => typeof url === "string" && /^turns?:/i.test(url)),
+    );
+    const timed = turn
+      .map((s) => /^(\d{10}):([a-f0-9-]+)$/i.exec(s.username || ""))
+      .find((match) => match && uuid.test(match[2]));
+    const expiry =
+      typeof expires === "number" &&
+      Number.isSafeInteger(expires) &&
+      expires > 0
+        ? expires
+        : Number(timed?.[1] || 0);
+    this.turnExpiresAt = turn.length ? expiry * 1000 : 0;
+    this.relayOnly ||= policy === "relay";
+    if (
+      turn.length &&
+      policy === undefined &&
+      !this.relayOnly &&
+      this.loadIcePolicy
+    ) {
+      const request = (this.policyRequest = new AbortController());
+      const timer = setTimeout(() => request.abort(), 4000);
+      try {
+        const cfg = await this.loadIcePolicy(request.signal);
+        this.relayOnly = cfg?.iceTransportPolicy !== "all";
+      } catch {
+        // Do not leak local candidates when the server policy cannot be verified.
+        this.relayOnly = true;
+      } finally {
+        clearTimeout(timer);
+        this.policyRequest = undefined;
+      }
+    }
+    if (this.relayOnly && !turn.length) throw new Error("relay_unavailable");
+    return turn.length > 0;
   }
 
   /**
@@ -540,6 +731,7 @@ export class ConferenceMediaClient {
     this.receiveVideo = options?.hideParticipantVideo !== true;
     this.configuredInputs.set("microphone", options?.audioInputId || "");
     this.configuredInputs.set("camera", options?.videoInputId || "");
+    const revision = { ...this.inputRevision };
     const microphone =
       captureDevices &&
       options?.microphoneEnabled !== false &&
@@ -588,11 +780,15 @@ export class ConferenceMediaClient {
             options?.audioInputId || options?.videoInputId
               ? constraints(false)
               : undefined,
-            () => !this.disposed,
+            () =>
+              !this.disposed &&
+              (!microphone ||
+                revision.microphone === this.inputRevision.microphone) &&
+              (!camera || revision.camera === this.inputRevision.camera),
           );
-          if (!captured) return;
-          stream = captured.stream;
-          if (captured.usedFallback) {
+          // If consent expired, skip fallback capture but keep the receive path.
+          stream = captured?.stream;
+          if (captured?.usedFallback) {
             this.preferredInputs.delete("microphone");
             this.preferredInputs.delete("camera");
           }
@@ -641,9 +837,10 @@ export class ConferenceMediaClient {
         return;
       }
       for (const track of stream.getTracks()) {
+        const input = track.kind === "audio" ? "microphone" : "camera";
         if (
-          (track.kind === "audio" && this.policy.microphoneBlocked) ||
-          (track.kind === "video" && this.policy.cameraBlocked)
+          this.sourceBlocked(input) ||
+          revision[input] !== this.inputRevision[input]
         ) {
           track.stop();
           stream.removeTrack(track);
@@ -725,6 +922,14 @@ export class ConferenceMediaClient {
           this.refreshLocal();
           return;
         }
+        if (
+          !slot &&
+          source === "video/screen" &&
+          this.screen?.getTracks().includes(track)
+        ) {
+          void this.stopScreen();
+          return;
+        }
         if (slot?.track !== track) return;
         if (localInput)
           this.update({
@@ -792,7 +997,10 @@ export class ConferenceMediaClient {
           (!this.pc ? this.local?.getVideoTracks()[0] : null)
         )?.readyState === "live",
       screenSharing:
-        this.sources.get("video/screen")?.track?.readyState === "live",
+        (
+          this.sources.get("video/screen")?.track ||
+          (!this.pc ? this.screen?.getVideoTracks()[0] : null)
+        )?.readyState === "live",
     });
   }
   /**
@@ -922,6 +1130,7 @@ export class ConferenceMediaClient {
       track.onended = null;
       track.stop();
     }
+    if (!this.pc && sources.includes("video/screen")) this.screen = null;
     if (tracks.size) this.refreshLocal();
     return tracks.size > 0;
   }
@@ -1034,7 +1243,8 @@ export class ConferenceMediaClient {
     this.policy = { ...policy };
     if (this.disposed) return;
     if (policy.screenBlocked || policy.cameraBlocked) this.screenRevision++;
-    if (policy.microphoneBlocked) this.screenAudioRevision++;
+    if (policy.microphoneBlocked) this.inputRevision.microphone++;
+    if (policy.cameraBlocked) this.inputRevision.camera++;
     const blocked: MediaSource[] = [];
     if (policy.microphoneBlocked) blocked.push("microphone", "audio/screen");
     if (policy.cameraBlocked) blocked.push("camera");
@@ -1070,6 +1280,10 @@ export class ConferenceMediaClient {
     enabled: boolean,
     deviceId?: string,
   ) {
+    if (!enabled && this.rejoining && !this.disposed) {
+      this.stopCapturedSources([source]);
+      return;
+    }
     if (this.disposed || !this.pc || this.view.controlBusy) return;
     if (deviceId !== undefined) this.configuredInputs.set(source, deviceId);
     deviceId =
@@ -1086,6 +1300,11 @@ export class ConferenceMediaClient {
       return;
     }
     this.update({ controlBusy: true, error: null });
+    const revision = this.inputRevision[source];
+    const current = () =>
+      !this.disposed &&
+      !this.sourceBlocked(source) &&
+      revision === this.inputRevision[source];
     if (!enabled) this.stopCapturedSources([source]);
     let captured: MediaStream | null = null;
     try {
@@ -1112,7 +1331,7 @@ export class ConferenceMediaClient {
         const result = await captureWithDeviceFallback(
           constraints(deviceId),
           deviceId ? constraints() : undefined,
-          () => !this.disposed && !this.sourceBlocked(source),
+          current,
         );
         if (!result) return;
         captured = result.stream;
@@ -1121,13 +1340,7 @@ export class ConferenceMediaClient {
           this.preferredInputs.delete(source);
         }
       }
-      if (
-        this.disposed ||
-        (enabled &&
-          (source === "microphone"
-            ? this.policy.microphoneBlocked
-            : this.policy.cameraBlocked))
-      ) {
+      if (this.disposed || (enabled && !current())) {
         captured?.getTracks().forEach(
           /**
            * Обработчик forEach выполняет переданный шаг вызова forEach в состоянии связи и WebRTC-медиа.
@@ -1162,12 +1375,7 @@ export class ConferenceMediaClient {
          *
          * @returns Promise, который после завершения операции возвращает: значение не возвращается; функция выполняет описанные действия и обновляет нужное состояние.
          */ async () => {
-          if (
-            enabled &&
-            (source === "microphone"
-              ? this.policy.microphoneBlocked
-              : this.policy.cameraBlocked)
-          ) {
+          if (enabled && !current()) {
             track?.stop();
             return;
           }
@@ -1221,7 +1429,7 @@ export class ConferenceMediaClient {
     }
     this.update({ controlBusy: true, error: null });
     const revision = ++this.screenRevision;
-    const audioRevision = this.screenAudioRevision;
+    const audioRevision = this.inputRevision.microphone;
     const current = () =>
       !this.disposed &&
       revision === this.screenRevision &&
@@ -1255,7 +1463,7 @@ export class ConferenceMediaClient {
       }
       if (
         this.policy.microphoneBlocked ||
-        audioRevision !== this.screenAudioRevision
+        audioRevision !== this.inputRevision.microphone
       )
         for (const track of stream.getAudioTracks()) {
           track.stop();
@@ -1293,7 +1501,7 @@ export class ConferenceMediaClient {
               current,
               () =>
                 !this.policy.microphoneBlocked &&
-                audioRevision === this.screenAudioRevision,
+                audioRevision === this.inputRevision.microphone,
             );
             return;
           }
@@ -1319,7 +1527,7 @@ export class ConferenceMediaClient {
             await this.replaceSource(
               "audio/screen",
               this.policy.microphoneBlocked ||
-                audioRevision !== this.screenAudioRevision
+                audioRevision !== this.inputRevision.microphone
                 ? null
                 : captured.getTracks().find(
                     /**
@@ -1564,13 +1772,47 @@ export class ConferenceMediaClient {
         event.type !== "ack")
     )
       return;
-    // Revocation cannot wait behind a browser sender or SDP operation.
-    if (event.type === "media.policy") {
-      const data = record(event.data);
-      const policy = record(data?.policy);
-      if (data?.mediaPeerId === this.view.mediaPeerId && policy)
-        this.setPolicy(policy as MediaPolicy);
+    const data = record(event.data);
+    if (!data) return;
+    // An ACK owns only a timer. It must not expire behind browser operations.
+    if (event.type === "ack") {
+      if (event.replyTo && data.type === "media.ready") {
+        clearTimeout(this.readyRequests.get(event.replyTo));
+        if (this.readyRequests.delete(event.replyTo))
+          this.checkRenewedSubscriptions();
+      }
       return;
+    }
+    // The next event may arrive before the queued join has created its peer.
+    if (
+      event.type === "media.joined" &&
+      this.joinedRequest &&
+      event.replyTo === this.joinedRequest &&
+      !this.acceptedPeerId &&
+      typeof data.mediaPeerId === "string" &&
+      uuid.test(data.mediaPeerId)
+    )
+      this.acceptedPeerId = data.mediaPeerId;
+
+    // Release hardware without waiting behind sender or SDP operations.
+    if (this.acceptedPeerId && data.mediaPeerId === this.acceptedPeerId) {
+      if (event.type === "media.policy") {
+        const policy = record(data.policy);
+        if (policy) this.setPolicy(policy as MediaPolicy);
+        return;
+      }
+      if (event.type === "media.left") {
+        this.stop();
+        return;
+      }
+      if (event.type === "media.state") {
+        if (data.state === "failed" && this.retryExpiredRelay()) return;
+        if (data.state === "failed" || data.state === "closed")
+          this.fail(
+            "Media-worker отключил медиасвязь. Повторите подключение камеры и микрофона.",
+          );
+        return;
+      }
     }
     this.queue = this.queue
       .then(
@@ -1606,50 +1848,37 @@ export class ConferenceMediaClient {
     if (this.disposed) return;
     const data = record(event.data);
     if (!data) return;
-    if (event.type === "ack") {
-      if (event.replyTo && data.type === "media.ready") {
-        clearTimeout(this.readyRequests.get(event.replyTo));
-        this.readyRequests.delete(event.replyTo);
-      }
-      return;
-    }
     if (event.type === "error") {
+      // Room-level errors share this socket. Missing ids never match an idle offer.
+      if (!event.replyTo) return;
       if (
-        data.code === "media_policy_blocked" &&
         event.replyTo === this.negotiation?.request &&
+        (data.code === "media_policy_blocked" ||
+          data.code === "screen_sharing_conflict") &&
         this.pc
       ) {
-        // Обновление политики может опередить предложение, уже отправленное этой вкладкой.
-        // Продолжаем принимать медиа конференции, освобождая отклонённый источник захвата.
+        const blocked = data.code === "media_policy_blocked";
+        const sources: MediaSource[] = blocked
+          ? [...this.sources.keys()]
+          : ["video/screen", "audio/screen"];
+        this.screenRevision++;
+        if (blocked) {
+          this.inputRevision.camera++;
+          this.inputRevision.microphone++;
+        }
+        this.stopCapturedSources(sources);
         await this.pc.setLocalDescription({ type: "rollback" });
+        if (this.disposed) return;
         this.negotiation = null;
-        for (const source of this.sources.keys())
-          await this.replaceSource(source, null);
+        for (const source of sources) await this.replaceSource(source, null);
+        if (this.disposed) return;
         this.screen = null;
         this.refreshLocal();
         this.localRevision++;
         this.update({
-          error:
-            "Организатор изменил разрешения. Передача устройств остановлена; приём конференции продолжается.",
-        });
-        await this.offer();
-        return;
-      }
-      if (
-        event.replyTo === this.negotiation?.request &&
-        data.code === "screen_sharing_conflict" &&
-        this.pc
-      ) {
-        await this.pc.setLocalDescription({ type: "rollback" });
-        this.negotiation = null;
-        await this.replaceSource("video/screen", null);
-        await this.replaceSource("audio/screen", null);
-        this.screen = null;
-        this.refreshLocal();
-        this.localRevision++;
-        this.update({
-          error:
-            "Экран уже показывает другой участник. Дождитесь окончания его демонстрации.",
+          error: blocked
+            ? "Организатор изменил разрешения. Передача устройств остановлена. Приём конференции продолжается."
+            : "Экран уже показывает другой участник. Дождитесь окончания его демонстрации.",
         });
         await this.offer();
         return;
@@ -1657,7 +1886,7 @@ export class ConferenceMediaClient {
       if (
         event.replyTo === this.joinedRequest ||
         event.replyTo === this.negotiation?.request ||
-        (event.replyTo && this.readyRequests.has(event.replyTo))
+        this.readyRequests.has(event.replyTo)
       )
         this.fail(
           "Медиасервис отклонил подключение. Проверьте доступ к конференции и повторите.",
@@ -1681,6 +1910,8 @@ export class ConferenceMediaClient {
         !list
       )
         throw new Error("invalid_join");
+      if (data.mediaPeerId === this.previousPeer)
+        throw new Error("stale_media_peer");
       const joinedPolicy = record(data.policy);
       if (joinedPolicy) this.setPolicy(joinedPolicy as MediaPolicy);
       for (const track of this.local?.getTracks() || []) {
@@ -1700,6 +1931,7 @@ export class ConferenceMediaClient {
         workerId: data.workerId,
         status: "Согласуем медиасвязь…",
       });
+      this.joinedRequest = "";
       this.catalog = list;
       const video = this.local?.getTracks().find(
         /**
@@ -1711,12 +1943,20 @@ export class ConferenceMediaClient {
          * @returns true, если проверяемый элемент удовлетворяет условию; false в противном случае.
          */ (track) => track.kind === "video",
       );
-      if (video)
-        await video.applyConstraints({
-          width: { ideal: capture.maxWidth, max: capture.maxWidth },
-          height: { ideal: capture.maxHeight, max: capture.maxHeight },
-          frameRate: { ideal: capture.maxFrameRate, max: capture.maxFrameRate },
-        });
+      if (video) {
+        try {
+          await video.applyConstraints({
+            width: { ideal: capture.maxWidth, max: capture.maxWidth },
+            height: { ideal: capture.maxHeight, max: capture.maxHeight },
+            frameRate: {
+              ideal: capture.maxFrameRate,
+              max: capture.maxFrameRate,
+            },
+          });
+        } catch (error) {
+          this.dropInitialInput(video, error);
+        }
+      }
       // Ограничения браузера применяются асинхронно. Остановка или переподключение во время ожидания
       // не должны восстанавливать PeerConnection или публиковать захваченный поток.
       if (this.disposed) return;
@@ -1726,35 +1966,52 @@ export class ConferenceMediaClient {
         data.iceTransportPolicy !== "relay"
       )
         throw new Error("invalid_ice_policy");
-      await this.createPeer(
-        data.iceServers as RTCIceServer[],
-        Number(data.maxPeers),
-        data.iceTransportPolicy === "relay" ? "relay" : "all",
+      const servers = data.iceServers as RTCIceServer[];
+      const available = await this.applyIcePolicy(
+        servers,
+        data.iceTransportPolicy,
+        data.iceExpiresAt,
       );
       if (this.disposed) return;
+      if (
+        this.previousPeer &&
+        this.turnExpiresAt &&
+        this.turnExpiresAt <= Date.now()
+      )
+        throw new Error("expired_relay");
+      await this.createPeer(
+        servers,
+        Number(data.maxPeers),
+        this.relayOnly ? "relay" : "all",
+      );
+      if (this.disposed) return;
+      this.rejoining = false;
+      this.update({
+        controlBusy: false,
+        canUseRelay: available && !this.relayOnly,
+        recoveringRelay: false,
+      });
       this.refreshLocal();
       await this.offer();
       return;
     }
     if (!this.pc || data.mediaPeerId !== this.view.mediaPeerId) return;
-    if (event.type === "media.policy") {
-      const policy = record(data.policy);
-      if (policy) this.setPolicy(policy as MediaPolicy);
-      return;
-    } else if (event.type === "media.answer") {
+    if (event.type === "media.answer") {
+      const offer = this.negotiation;
       if (
-        data.negotiationId !== this.negotiation?.id ||
+        !offer ||
+        data.negotiationId !== offer.id ||
         typeof data.sdp !== "string" ||
         data.sdp.length > 262144
       )
         return;
-      const offer = this.negotiation!;
       await this.pc.setRemoteDescription({ type: "answer", sdp: data.sdp });
       if (this.disposed) return;
       this.remoteDescriptionReady = true;
-      for (const candidate of this.remoteICE.splice(0))
+      for (const candidate of this.remoteICE.splice(0)) {
         await this.pc.addIceCandidate(candidate || undefined);
-      if (this.disposed) return;
+        if (this.disposed) return;
+      }
       // Передача RTP нового согласованного отправителя начинается только после применения
       // ответа браузером. Последовательная обработка команд WS ставит ready перед следующим offer.
       if (this.readyRequests.size >= 32) throw new Error("ready_limit");
@@ -1859,18 +2116,12 @@ export class ConferenceMediaClient {
                 received.streamIds.includes(entry.streamId),
             )
           )
-            this.received.delete(key);
+            this.detachRemote(key);
         }
       }
       this.catalog = list;
       this.syncRemoteStreams();
-    } else if (event.type === "media.state") {
-      if (data.state === "failed" || data.state === "closed")
-        this.fail(
-          "Media-worker отключил медиасвязь. Повторите подключение камеры и микрофона.",
-        );
-    } else if (event.type === "media.left") {
-      this.stop();
+      this.checkRenewedSubscriptions();
     } else if (event.type === "media.published") {
       const list = tracks([data.track]);
       if (!list || list[0].mediaPeerId !== this.view.mediaPeerId)
@@ -1888,6 +2139,24 @@ export class ConferenceMediaClient {
     ) {
       this.ownPublished.delete(data.trackId);
     }
+  }
+
+  /** A failed input must not prevent reception or publish an unprocessed track. */
+  private dropInitialInput(track: MediaStreamTrack, error: unknown) {
+    if (this.disposed) return;
+    track.onended = null;
+    this.local?.removeTrack(track);
+    if (track.readyState === "live") {
+      track.stop();
+      this.update({
+        error: captureErrorMessage(
+          error,
+          track.kind === "audio" ? "audio" : "video",
+          this.platform,
+        ),
+      });
+    }
+    this.refreshLocal();
   }
 
   /**
@@ -1926,43 +2195,54 @@ export class ConferenceMediaClient {
           ? "audio"
           : "video";
       const screen = source.endsWith("/screen");
-      const track = screen
-        ? null
-        : this.local!.getTracks().find(
-            /**
-             * Обработчик find проверяет, соответствует ли текущий элемент условию выборки или поиска.
-             *
-             * @args
-             *   - t — одна дорожка проверяемого медиапотока.
-             *
-             * @returns true, если проверяемый элемент удовлетворяет условию; false в противном случае.
-             */ (t) => t.kind === kind && t.readyState === "live",
-          ) || null;
+      const stream = screen ? this.screen : this.local;
+      let track =
+        !stream || this.sourceBlocked(source)
+          ? null
+          : stream.getTracks().find(
+              /**
+               * Обработчик find проверяет, соответствует ли текущий элемент условию выборки или поиска.
+               *
+               * @args
+               *   - t — одна дорожка проверяемого медиапотока.
+               *
+               * @returns true, если проверяемый элемент удовлетворяет условию; false в противном случае.
+               */ (t) => t.kind === kind && t.readyState === "live",
+            ) || null;
       let outgoing = track;
-      if (source === "microphone" && track) {
-        const processed = new MicrophoneGain(track, this.microphoneVolume);
-        this.pendingMicrophoneGain = processed;
+      if (source === "microphone" && track && this.microphoneGain) {
+        outgoing = this.microphoneGain.track;
+      } else if (source === "microphone" && track) {
+        let processed: MicrophoneGain | null = null;
         try {
+          processed = new MicrophoneGain(track, this.microphoneVolume);
+          this.pendingMicrophoneGain = processed;
           await processed.ready();
+          if (
+            this.disposed ||
+            track.readyState !== "live" ||
+            this.sourceBlocked(source)
+          ) {
+            processed.dispose();
+            if (this.disposed) return;
+            track = outgoing = null;
+          } else {
+            this.microphoneGain = processed;
+            outgoing = processed.track;
+          }
+        } catch (error) {
+          processed?.dispose();
+          if (this.disposed) return;
+          if (track) this.dropInitialInput(track, error);
+          track = outgoing = null;
         } finally {
           if (this.pendingMicrophoneGain === processed)
             this.pendingMicrophoneGain = null;
         }
-        if (this.disposed) {
-          processed.dispose();
-          return;
-        }
-        if (track.readyState !== "live" || this.sourceBlocked(source)) {
-          processed.dispose();
-          outgoing = null;
-        } else {
-          this.microphoneGain = processed;
-          outgoing = processed.track;
-        }
       }
       const transceiver = pc.addTransceiver(outgoing || kind, {
         direction: outgoing ? "sendrecv" : "recvonly",
-        ...(outgoing ? { streams: [this.local!] } : {}),
+        ...(outgoing ? { streams: [stream!] } : {}),
       });
       this.sources.set(source, {
         sender: transceiver.sender,
@@ -2040,19 +2320,20 @@ export class ConferenceMediaClient {
           ) || [];
         for (const [id, previous] of this.received) {
           if (
-            previous.track.kind === event.track.kind &&
-            previous.streamIds.some(
-              /**
-               * Обработчик some проверяет, соответствует ли текущий элемент условию выборки или поиска.
-               *
-               * @args
-               *   - id — идентификатор ресурса или конференции данного запроса.
-               *
-               * @returns true, если проверяемый элемент удовлетворяет условию; false в противном случае.
-               */ (id) => streamIds.includes(id),
-            )
+            id === event.track.id ||
+            (previous.track.kind === event.track.kind &&
+              previous.streamIds.some(
+                /**
+                 * Обработчик some проверяет, соответствует ли текущий элемент условию выборки или поиска.
+                 *
+                 * @args
+                 *   - id — идентификатор ресурса или конференции данного запроса.
+                 *
+                 * @returns true, если проверяемый элемент удовлетворяет условию; false в противном случае.
+                 */ (id) => streamIds.includes(id),
+              ))
           )
-            this.received.delete(id);
+            this.detachRemote(id);
         }
         if (!this.received.has(event.track.id) && this.received.size >= 128) {
           this.fail("Превышен лимит удалённых медиа-треков.");
@@ -2071,7 +2352,7 @@ export class ConferenceMediaClient {
            */ () => {
             if (this.received.get(event.track.id)?.track !== event.track)
               return;
-            this.received.delete(event.track.id);
+            this.detachRemote(event.track.id);
             this.syncRemoteStreams();
           };
         this.syncRemoteStreams();
@@ -2086,7 +2367,31 @@ export class ConferenceMediaClient {
         if (this.disposed) return;
         const state = pc.connectionState;
         this.update({ connectionState: state });
+        if (
+          (state === "disconnected" || state === "failed") &&
+          this.retryExpiredRelay()
+        )
+          return;
         if (state === "connected") {
+          this.usingRelay = this.relayOnly;
+          this.checkRenewedSubscriptions();
+          if (
+            !this.relayOnly &&
+            this.turnExpiresAt &&
+            typeof pc.getStats === "function"
+          ) {
+            void pc
+              .getStats()
+              .then((report) => {
+                if (this.pc !== pc || this.disposed) return;
+                this.usingRelay =
+                  summarizeRtcStats(report).summary.route === "relay";
+                if (this.usingRelay) this.update({ canUseRelay: false });
+              })
+              .catch(() => {
+                /* A missing route is not proof of a failed relay. */
+              });
+          }
           if (!this.negotiation) clearTimeout(this.timer);
           clearTimeout(this.disconnectedTimer);
           this.update({ status: "Медиасвязь подключена" });
@@ -2162,6 +2467,16 @@ export class ConferenceMediaClient {
       pc.signalingState !== "stable"
     )
       return;
+    // Local control changes and inbound signalling share one negotiation.
+    // Once SDP fails, its state is ambiguous and a retry needs a new peer.
+    try {
+      await this.sendOffer(pc);
+    } catch {
+      this.fail("Не удалось согласовать медиасвязь. Подключитесь снова.");
+    }
+  }
+
+  private async sendOffer(pc: RTCPeerConnection) {
     const id = crypto.randomUUID();
     const negotiation = {
       id,
@@ -2170,7 +2485,10 @@ export class ConferenceMediaClient {
       localRevision: this.localRevision,
     };
     this.negotiation = negotiation;
-    await pc.setLocalDescription(await pc.createOffer());
+    this.deadline("Не удалось подготовить медиасвязь. Подключитесь снова.");
+    const description = await pc.createOffer();
+    if (this.disposed || this.pc !== pc) return;
+    await pc.setLocalDescription(description);
     if (this.disposed || this.pc !== pc) return;
     negotiation.request = this.send("media.offer", {
       mediaPeerId: this.view.mediaPeerId,
@@ -2212,11 +2530,21 @@ export class ConferenceMediaClient {
         ),
     });
     this.hasSentOffer = true;
-    for (const candidate of this.localICE.splice(0)) this.sendICE(candidate);
+    for (const candidate of this.localICE.splice(0)) {
+      this.sendICE(candidate);
+      if (this.disposed) return;
+    }
     this.deadline(
       "Ответ на медиа offer не получен. Повторите подключение камеры и микрофона.",
     );
   }
+  private detachRemote(id: string) {
+    // The receiver remains reusable. Only this client's subscription ends.
+    const previous = this.received.get(id);
+    if (previous) previous.track.onended = null;
+    this.received.delete(id);
+  }
+
   /**
    * syncRemoteStreams обновляет удалённые потоки по действующим дорожкам и серверным сведениям источников.
    *
@@ -2236,21 +2564,15 @@ export class ConferenceMediaClient {
     >();
     for (const entry of this.catalog) {
       if (entry.mediaPeerId === this.view.mediaPeerId) continue;
-      const track =
-        this.received.get(entry.id)?.track ||
-        [...this.received.values()].find(
-          /**
-           * Обработчик find проверяет, соответствует ли текущий элемент условию выборки или поиска.
-           *
-           * @args
-           *   - received — входное значение received текущего шага обработки.
-           *
-           * @returns true, если проверяемый элемент удовлетворяет условию; false в противном случае.
-           */
-          (received) =>
-            received.track.kind === entry.kind &&
-            received.streamIds.includes(entry.streamId),
-        )?.track;
+      // A receiver may retain an earlier publication's track id after a new
+      // msid arrives. Only a streamless receiver can rely on the id alone.
+      const track = [...this.received.values()].find(
+        (received) =>
+          received.track.kind === entry.kind &&
+          (received.streamIds.length
+            ? received.streamIds.includes(entry.streamId)
+            : received.track.id === entry.id),
+      )?.track;
       if (!track || track.readyState === "ended") continue;
       const group = grouped.get(entry.streamId) || {
         mediaPeerId: entry.mediaPeerId,

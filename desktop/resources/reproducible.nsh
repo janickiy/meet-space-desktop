@@ -8,7 +8,52 @@ SetDateSave off
   !insertmacro MUI_PAGE_WELCOME
 !macroend
 
-; Electron registers meetspace:// for the current user when the app launches.
+; Only the installed copy may claim meetspace://. Capture this channel's old
+; location before electron-builder uninstalls it and writes the new location.
+!include LogicLib.nsh
+
+!macro customInit
+  Var /GLOBAL previousMeetSpaceInstall
+  ReadRegStr $previousMeetSpaceInstall HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
+!macroend
+
+!macro registerMeetSpaceProtocol Key Executable PreviousDirectory
+  Push $8
+  Push $9
+  Push $R0
+  StrCpy $R0 0
+  ; A failed ReadRegStr cannot distinguish a missing key from a different
+  ; shell verb, a delegate handler, or a denied read. Only claim absent keys.
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000001,w "${Key}",i 0,i 0x20019,*p .r8)i.r9'
+  ${If} $9 = 0
+    System::Call 'advapi32::RegCloseKey(p r8)'
+    ReadRegStr $9 HKCU "${Key}\shell\open\command" ""
+    ${If} $9 == '"$INSTDIR\${Executable}" "%1"'
+      StrCpy $R0 1
+    ${ElseIf} "${PreviousDirectory}" != ""
+    ${AndIf} $9 == '"${PreviousDirectory}\${Executable}" "%1"'
+      StrCpy $R0 1
+    ${EndIf}
+  ${ElseIf} $9 = 2
+    ; Do not shadow a system-wide handler with a new per-user registration.
+    System::Call 'advapi32::RegOpenKeyExW(p 0x80000002,w "${Key}",i 0,i 0x20019,*p .r8)i.r9'
+    ${If} $9 = 0
+      System::Call 'advapi32::RegCloseKey(p r8)'
+    ${ElseIf} $9 = 2
+      StrCpy $R0 1
+    ${EndIf}
+  ${EndIf}
+  ${If} $R0 = 1
+    WriteRegStr HKCU "${Key}" "" "URL:MeetSpace"
+    WriteRegStr HKCU "${Key}" "URL Protocol" ""
+    WriteRegStr HKCU "${Key}\DefaultIcon" "" '"$INSTDIR\${Executable}",0'
+    WriteRegStr HKCU "${Key}\shell\open\command" "" '"$INSTDIR\${Executable}" "%1"'
+  ${EndIf}
+  Pop $R0
+  Pop $9
+  Pop $8
+!macroend
+
 !macro removeOwnedMeetSpaceProtocol Key Executable
   Push $R0
   ReadRegStr $R0 HKCU "${Key}\shell\open\command" ""
@@ -25,7 +70,6 @@ SetDateSave off
 
 !if "${APP_ID}" == "com.janickiy.meetspace.desktop.test"
 !ifndef BUILD_UNINSTALLER
-!include LogicLib.nsh
 !include Win\COM.nsh
 
 ; Some test builds left an extra link untracked by the installer registry.
@@ -75,14 +119,17 @@ Function migrateLegacyMeetSpaceShortcut
   ${EndIf}
   Pop $R0
 FunctionEnd
+!endif
+!endif
 
 !macro customInstall
-  Push "$SMPROGRAMS"
-  Call migrateLegacyMeetSpaceShortcut
-  ${IfNot} ${isNoDesktopShortcut}
-    Push "$DESKTOP"
+  !insertmacro registerMeetSpaceProtocol "Software\Classes\meetspace" "${APP_EXECUTABLE_FILENAME}" "$previousMeetSpaceInstall"
+  !if "${APP_ID}" == "com.janickiy.meetspace.desktop.test"
+    Push "$SMPROGRAMS"
     Call migrateLegacyMeetSpaceShortcut
-  ${EndIf}
+    ${IfNot} ${isNoDesktopShortcut}
+      Push "$DESKTOP"
+      Call migrateLegacyMeetSpaceShortcut
+    ${EndIf}
+  !endif
 !macroend
-!endif
-!endif

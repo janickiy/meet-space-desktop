@@ -1,13 +1,22 @@
 {
   "source": "frontend/public/branding/meetspace-app-blue.svg",
-  "sourceSet": "MeetSpace-SVG supplied by user, 2026-10-16",
-  "sourceSetPath": "/Users/aleksandranickij/htdocs/лого/MeetSpace-SVG",
-  "sourceSHA256": "d27918f4a7644c8e4c16b1c08477e429d23f0130f86a13209aff9b55f3aba378",
-  "conversion": "SVG rendered with sharp 0.35.5; PNG 512px; ICO embeds PNG images at 16,24,32,48,64,128,256px; aspect ratio preserved; alpha transparency retained",
-  "usage": "User-provided MeetSpace application branding; native app, taskbar, tray and Windows installer use the blue app variant",
+  "sourceSet": "MeetSpace-Icons.zip",
+  "sourceSetSHA256": "d12a96640c992168f74d8691b5c34da514f135fdfcb50ddfc7a17b8475348778",
+  "originals": {
+    "meetspace-app-blue.svg": "53481cc279db74d1ecd859291e73a6c74573d5eb757ca42bfc3d9f923063bf60",
+    "meetspace-app-dark.svg": "a245cb8ab7d41d005ef8a79b345caee137335d14711522931b492cc1c0c8e31b",
+    "meetspace-app-outline.svg": "790f7ae3bbde2b36b2191dd624f0180651debcb84e232686679e0a088bab5b59",
+    "meetspace-app-violet.svg": "7d600dbeb39782383b5b5cdd2163fb375012977fcbb53810c666e74ed33b812a",
+    "meetspace-app-white.svg": "accaf64b0e8d5ca8be8158bc256c794310ec193c50f48ef86fb5e048c0867707"
+  },
+  "sourceSHA256": "53481cc279db74d1ecd859291e73a6c74573d5eb757ca42bfc3d9f923063bf60",
+  "conversion": "Sharp 0.35.5 renders the blue SVG as a 512px PNG and embeds transparent PNGs in the ICO at 16, 24, 32, 48, 64, 128, 256px.",
+  "usage": "Windows, Linux and macOS application icons use the blue variant. The UI and installer bitmaps combine the supplied mark-color with the existing MeetSpace wordmark.",
   "outputs": {
-    "icon.svg": "d27918f4a7644c8e4c16b1c08477e429d23f0130f86a13209aff9b55f3aba378",
-    "icon.png": "1ba6531d79b46cb160af407af6e6aec5f349abd9d1a0da669fa728c214f1a5fa",
-    "icon.ico": "d6355188a4d58426706cc0427e23e70869ad723f3c1c280a8d15d618bc9587a1"
+    "icon.svg": "53481cc279db74d1ecd859291e73a6c74573d5eb757ca42bfc3d9f923063bf60",
+    "icon.png": "87b92d65ad83e6fc34f8950b1d0e87ff04bae10f4d36c68e7876cecd2f247df7",
+    "icon.ico": "abe0a1ec82c8b5e43143ead064485dd6cf71d3774bd3e5135e47031bdad11895",
+    "installer/header.bmp": "f665cdc5599db5119de395bb0b99b4a1e0310209ba78bdd5d86c5a681b88c392",
+    "installer/sidebar.bmp": "ad530de451f7d4aa1f7b16218a85e5abd48350d0bf8942ea430b0b6b8d7e3758"
   }
 }

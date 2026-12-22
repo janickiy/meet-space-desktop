@@ -1,3 +1,9 @@
+import {
+  useCurrentSessionCheck,
+  reconnectBackoff,
+  refreshRealtimeQuery,
+  reconnectAllowed,
+} from "./realtimeRecovery";
 import { getAccessToken } from "./api";
 import { isDesktopBuild } from "./platform/build";
 import { DesktopSocket, type RealtimeSocket } from "./platform/transport";
@@ -9,7 +15,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import { receiveDirectCallEvent } from "./components/DirectCalls";
 import { invalidateFolders, purgeFolder, purgeFolderTarget } from "./folders";
 import {
@@ -212,6 +218,7 @@ export function acceptPersonalEvent(
 }
 export function usePersonalRealtime(userId?: string) {
   const client = useQueryClient();
+  const currentSession = useCurrentSessionCheck();
   const location = useLocation();
   const navigate = useNavigate();
   // Declarative routers change navigate's identity when the route changes.
@@ -244,24 +251,25 @@ export function usePersonalRealtime(userId?: string) {
     const seen = new Map<string, number>();
     let socket: RealtimeSocket | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let attempts = 0;
+    const backoff = reconnectBackoff();
     const refresh = () => {
-      void client.invalidateQueries({ queryKey: ["notifications", userId] });
-      void client.invalidateQueries({ queryKey: ["personal-list"] });
-      void client.invalidateQueries({ queryKey: ["personal-summary"] });
-      void client.invalidateQueries({ queryKey: ["personal-detail"] });
+      refreshRealtimeQuery(client, ["notifications", userId]);
+      refreshRealtimeQuery(client, ["personal-list", userId]);
+      refreshRealtimeQuery(client, ["personal-summary", userId]);
+      refreshRealtimeQuery(client, ["personal-detail"]);
       void invalidateFolders(client, userId);
     };
     const retry = () => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !currentSession() || timer !== undefined)
+        return;
       client.setQueryData(connectionKey, "reconnecting");
-      timer = setTimeout(
-        () => void connect(),
-        Math.min(30000, 1000 * 2 ** Math.min(attempts++, 5)) +
-          Math.random() * 250,
-      );
+      timer = setTimeout(() => {
+        timer = undefined;
+        void connect();
+      }, backoff.delay());
     };
     const connect = async () => {
+      if (controller.signal.aborted || !currentSession()) return;
       try {
         if (isDesktopBuild) {
           socket = new DesktopSocket(
@@ -270,22 +278,28 @@ export function usePersonalRealtime(userId?: string) {
           );
         } else {
           const ticket = await api.userWSTicket(controller.signal);
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || !currentSession()) return;
           const url = new URL("/api/v1/ws", window.location.origin);
           url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
           url.searchParams.set("ticket", ticket.ticket);
           socket = new WebSocket(url);
         }
+        const current = socket;
         socket.onopen = () => {
-          if (controller.signal.aborted) return;
+          if (
+            controller.signal.aborted ||
+            !currentSession() ||
+            socket !== current
+          )
+            return;
           client.setQueryData(connectionKey, "connected");
-          attempts = 0;
+          backoff.opened();
           refresh();
           void client.invalidateQueries({
             queryKey: ["direct-call-active", userId],
           });
-          void client.invalidateQueries({ queryKey: ["personal-chat"] });
-          void client.invalidateQueries({ queryKey: ["personal-chat-read"] });
+          refreshRealtimeQuery(client, ["personal-chat"]);
+          refreshRealtimeQuery(client, ["personal-chat-read"]);
           // Reconnect can follow missed deletion or membership events; discard stale snippets first.
           void client.resetQueries({
             queryKey: ["personal-chat-search"],
@@ -293,7 +307,12 @@ export function usePersonalRealtime(userId?: string) {
           });
         };
         socket.onmessage = ({ data }) => {
-          if (controller.signal.aborted) return;
+          if (
+            controller.signal.aborted ||
+            !currentSession() ||
+            socket !== current
+          )
+            return;
           if (typeof data !== "string") return;
           if (receiveDirectCallEvent(data, userId)) return;
           const folderEvent = acceptFolderEvent(data);
@@ -396,10 +415,8 @@ export function usePersonalRealtime(userId?: string) {
           refresh();
           if (event.type.startsWith("conversation.member."))
             void client.invalidateQueries({ queryKey: ["group-members", id] });
-          void client.invalidateQueries({ queryKey: ["personal-chat", id] });
-          void client.invalidateQueries({
-            queryKey: ["personal-chat-read", id],
-          });
+          refreshRealtimeQuery(client, ["personal-chat", id, userId]);
+          refreshRealtimeQuery(client, ["personal-chat-read", id, userId]);
           if (["message.updated", "message.deleted"].includes(event.type))
             // Invalidation retains old data on a failed refetch; reset removes edited/deleted text immediately.
             void client.resetQueries({
@@ -427,10 +444,26 @@ export function usePersonalRealtime(userId?: string) {
               text: m.text.slice(0, 120) || "Вложение",
             });
         };
-        socket.onerror = () => socket?.close();
-        socket.onclose = retry;
-      } catch {
-        retry();
+        socket.onerror = () => current.close();
+        socket.onclose = (event) => {
+          if (
+            controller.signal.aborted ||
+            !currentSession() ||
+            socket !== current
+          )
+            return;
+          socket = undefined;
+          void reconnectAllowed(event, controller.signal).then((allowed) => {
+            if (controller.signal.aborted || !currentSession()) return;
+            if (allowed) retry();
+            else client.setQueryData(connectionKey, "disconnected");
+          });
+        };
+      } catch (error) {
+        if (controller.signal.aborted || !currentSession()) return;
+        if (error instanceof ApiError && [401, 403, 409].includes(error.status))
+          client.setQueryData(connectionKey, "disconnected");
+        else retry();
       }
     };
     void connect();
@@ -444,7 +477,7 @@ export function usePersonalRealtime(userId?: string) {
       setNotice(null);
       client.removeQueries({ queryKey: connectionKey, exact: true });
     };
-  }, [userId, client]);
+  }, [userId, client, currentSession]);
   return {
     unread: summary.data?.unreadCount ?? 0,
     notice,

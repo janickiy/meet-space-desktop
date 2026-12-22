@@ -12,6 +12,8 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
   let window, state={busy:false,phase:'idle',hasCredentials:false};
   let sequence=0, statusReply='running';
   const resolvedPublicIpv4='78.17.198.175'; // Deterministic remote preflight result; no network request.
+  const separate={httpsPort:8444,publicOrigin:'https://meet.example.com:8444',owner443:'docker:edge-proxy',httpMode:'external'};
+  const shared={httpsPort:443,publicOrigin:'https://meet.example.com',httpMode:'nginx',nginxProxyPort:19081};
   const plan = {hash:'a'.repeat(64),version:'v1.2.3',commit:'b'.repeat(40),options:{domain:'meet.example.com',publicIpv4:'8.8.8.8'},architecture:'arm64',installDocker:true,expiresAt:Math.floor(Date.now()/1000)+900,sourceSelection:'release: v1.2.3',sourceSha256:'c'.repeat(64),resourceProfile:'compact-test',installDockerPluginsOnly:false,missingDockerPlugins:[],actions:['install-docker']};
   const phases=['docker','source','images','configuration','dependencies','backup','migrations','https','services','readiness'];
   const preflightChecks = [
@@ -21,8 +23,8 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
     {id:'memory',title:'Оперативная память',level:'pass',detail:'8 ГБ RAM. Можно использовать стандартный режим установки.'},
     {id:'disk',title:'Свободное место',level:'pass',detail:'42 ГБ доступно. Для компонентов и записей требуется не менее 30 ГБ.'},
     {id:'docker',title:'Docker',level:'pass',detail:'Docker уже установлен. Используем существующую установку и сохраним её данные.'},
-    {id:'port-80',title:'Порт 80/TCP',level:'warn',detail:'Порт занят. Существующий сервис не останавливался; совместное размещение проверяется планом.'},
-    {id:'port-443',title:'Порт 443/TCP',level:'warn',detail:'Порт занят. Существующий сервис не останавливался; совместное размещение проверяется планом.'},
+    {id:'port-tcp-80',title:'Порт 80/TCP',level:'warn',detail:'Порт занят. Проверим возможность совместного размещения.'},
+    {id:'port-tcp-443',title:'Порт 443/TCP',level:'warn',detail:'Порт занят службой Nginx. Проверим возможность добавить сайт MeetSpace.'},
     {id:'dns',title:'DNS домена',level:'warn',detail:'Домен пока не разрешается. До запуска HTTPS настройте DNS на адрес сервера.'},
     {id:'external-network',title:'Firewall и внешняя сеть',level:'unknown',detail:'Внешние TCP/UDP и cloud firewall требуют отдельной проверки.'},
   ];
@@ -39,7 +41,13 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
       calls.push({action,input}); state.error=undefined;
       if(action==='discover') state={busy:false,phase:'host-key',hasCredentials:false,endpoint:input.endpoint,identity:{fingerprint:'SHA256:'+'F'.repeat(43),algorithm:'ssh-ed25519',changed:false,trusted:false}};
       if(action==='acceptHostKey'){assert.equal(input.fingerprint,state.identity.fingerprint);state.identity.trusted=true;state.phase='trusted';}
-      if(action==='preflight') {assert.equal(input.credentials.password,'local-ui-fixture-only');assert.equal(Object.hasOwn(input,'publicIpv4'),false); state.hasCredentials=true;state.phase='preflight';state.preflight={domain:input.domain,publicIpv4:resolvedPublicIpv4,checkedAt:new Date().toISOString(),ready:true,checks:preflightChecks};}
+      if(action==='preflight') {
+        assert.equal(input.tlsMode,'letsencrypt');
+        assert.equal(input.credentials.password,'local-ui-fixture-only');
+        assert.equal(Object.hasOwn(input,'publicIpv4'),false);
+        state.hasCredentials=true;state.phase='preflight';
+        state.preflight={domain:input.domain,tlsMode:input.tlsMode,publicIpv4:resolvedPublicIpv4,checkedAt:new Date().toISOString(),ready:true,checks:preflightChecks};
+      }
       if(action==='plan'){
         assert.ok(['images','source'].includes(input.options.imageMode));
         assert.equal(input.options.imageRelease,input.options.imageMode==='images'?'latest':undefined);
@@ -48,13 +56,13 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
         plan.options={...input.options,publicIpv4:state.preflight.publicIpv4};plan.imageMode=input.options.imageMode;
         plan.imageArchiveSha256=plan.imageMode==='images'?'d'.repeat(64):undefined;
         plan.imageArchiveBytes=plan.imageMode==='images'?200*1024*1024:undefined;
-        state.plan=structuredClone(plan);state.phase='planned';assert.equal(input.smtpPassword,undefined);
+        state.plan={...structuredClone(plan),...(plan.imageMode==='images'?shared:separate)};state.phase='planned';assert.equal(input.smtpPassword,undefined);
       }
       if(action==='apply') {
         assert.equal(input.confirmedPlanHash,plan.hash);assert.equal(input.acceptAcmeTerms,true);assert.equal(input.confirmDockerInstall,true);
         if(plan.options.smtp) assert.equal(input.smtpPassword,'smtp-ui-fixture-only');
         else assert.ok(input.smtpPassword===undefined || input.smtpPassword==='', 'Disabled SMTP must not retain a password');
-        state.ticket={jobId:'592ec96c-2562-4509-95ef-fbe145f2e22f',domain:plan.options.domain,...state.endpoint,planHash:plan.hash};
+        state.ticket={jobId:'592ec96c-2562-4509-95ef-fbe145f2e22f',domain:plan.options.domain,publicOrigin:state.plan.publicOrigin,...state.endpoint,planHash:plan.hash};
         state.phase='error';state.error={code:'NETWORK',message:'Соединение прервано. Проверьте состояние задания.'};state.hasCredentials=false;
       }
       if(action==='status') {
@@ -66,6 +74,7 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
           state.phase='error';state.error={code:'NETWORK',message:'Не удалось обновить состояние задания.'};
         } else {
           state.phase='running';state.status=status(statusReply,'images:api');
+          if(statusReply==='needs_recovery') Object.assign(state.status,{errorCode:'NGINX_RELOAD_FAILED',errorMessage:'Проверьте конфигурацию Nginx и возобновите установку.'});
         }
       }
       if(action==='resume'){assert.equal(input.confirmedPlanHash,state.ticket.planHash);state.phase='completed';state.hasCredentials=false;state.status=status('completed','readiness');}
@@ -196,9 +205,10 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
     };
     const openSaved=async()=>{await assertSavedLanding();await clickText('Открыть сохранённую установку');};
     await visible('Команда ближе.');await click('[data-onboarding=connect]');await visible('Подключиться к серверу');
-    state={busy:false,phase:'planned',hasCredentials:false,endpoint:{host:'saved-vps.example.com',port:22,user:'root'},identity:{fingerprint:'SHA256:'+'F'.repeat(43),algorithm:'ssh-ed25519',changed:false,trusted:true},plan:structuredClone(plan),ticket:{jobId:'84a53fb8-fb75-425a-b1a0-50cbe30cc573',domain:plan.options.domain,host:'saved-vps.example.com',port:22,user:'root',planHash:plan.hash}};
+    state={busy:false,phase:'planned',hasCredentials:false,endpoint:{host:'saved-vps.example.com',port:22,user:'root'},identity:{fingerprint:'SHA256:'+'F'.repeat(43),algorithm:'ssh-ed25519',changed:false,trusted:true},plan:{...structuredClone(plan),...separate},ticket:{jobId:'84a53fb8-fb75-425a-b1a0-50cbe30cc573',domain:plan.options.domain,publicOrigin:separate.publicOrigin,host:'saved-vps.example.com',port:22,user:'root',planHash:plan.hash}};
     const savedTicket=structuredClone(state.ticket);
     await clickText('Установить сервер по SSH');await assertSavedLanding();
+    assert.equal(await execute("document.querySelector('.desktop-ssh-saved-entry strong').textContent"),separate.publicOrigin);
     assert.equal(calls.length,0,'Reading a saved job must not dispatch any SSH action');
     await capture('ssh-saved-entry-1280-light');
     await capture('ssh-saved-entry-800-dark',{width:800,height:900,theme:'dark'});
@@ -276,6 +286,12 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
     await field('desktop-smtp-host','smtp.example.com');await field('desktop-smtp-from','meetings@example.com');await field('desktop-smtp-username','meetings@example.com');await clickText('Проверить готовность хоста');
     await visible('Подготовить план установки');
     assert.equal(await execute("document.querySelectorAll('.desktop-ssh-checks li').length"),preflightChecks.length);
+    assert.match(await execute("document.querySelector('.desktop-ssh-checks li').textContent"),/443.*Nginx/);
+    await click('input[name="desktop-ssh-tls-mode"][value="custom"]');
+    await visible('Повторите проверку хоста');
+    assert.equal(await isDisabled('Подготовить план установки'),true);
+    await click('input[name="desktop-ssh-tls-mode"][value="letsencrypt"]');
+    await visible('Порт занят службой Nginx');
     await capture('ssh-checks-1280-light',{selector:'.desktop-ssh-preflight'});
     await capture('ssh-checks-1920-light',{width:1920,height:1080,selector:'.desktop-ssh-preflight'});
     await capture('ssh-checks-1920-dark',{width:1920,height:1080,theme:'dark',selector:'.desktop-ssh-preflight'});
@@ -288,6 +304,10 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
     assert.equal(calls.find(c=>c.action==='plan').input.options.imageRelease,'latest');
     assert.equal(Object.hasOwn(calls.find(c=>c.action==='plan').input.options,'publicIpv4'),false);
     const imagePlan=await execute(`document.querySelector('.desktop-ssh-plan').textContent`);
+    assert.ok(imagePlan.includes(shared.publicOrigin));
+    assert.match(imagePlan,/Общий порт 443 с Nginx/);
+    assert.ok(imagePlan.includes('127.0.0.1:19081'));
+    assert.ok(imagePlan.includes('TCP 80, 443, 3478'));
     assert.match(imagePlan,/Готовые Docker-образы/);assert.match(imagePlan,/SHA-256 архива образов/);assert.match(imagePlan,/200 МБ/);
     assert.ok(imagePlan.includes('d'.repeat(64)));
     assert.ok(imagePlan.includes(resolvedPublicIpv4),'The resulting immutable plan displays the IP obtained by native preflight');
@@ -353,6 +373,7 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
     statusReply='needs_recovery';
     await field('desktop-ssh-password','local-ui-fixture-only');await clickText('Проверить состояние');await visible('Установка ждёт продолжения');
     const recovery=await assertProgress(20,'needs_recovery');
+    await visible('Проверьте конфигурацию Nginx и возобновите установку.');
     assert.equal(recovery.mode,'needs_recovery');
     assert.equal(recovery.completedSteps,2);
     assert.match(recovery.text,/Загрузка Docker-образов/);
@@ -447,6 +468,7 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
     // A second, explicit source selection must change the real plan request;
     // it must not silently fall back to ready images or retain the prior archive.
     statusReply='running';
+    preflightChecks.find(check=>check.id==='port-tcp-443').detail='Порт 443 использует контейнер Docker edge-proxy.';
     await visible('IP-адрес или имя VPS');
     await field('desktop-ssh-host','vps.example.com');await clickText('Проверить ключ хоста');await visible('Подтвердите ключ хоста');
     await click('.desktop-ssh-trust input[type=checkbox]');await clickText('Доверять этому ключу');await visible('Домен MeetSpace');
@@ -457,6 +479,12 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
     const sourceRequest=calls.filter(c=>c.action==='plan').at(-1);
     assert.equal(sourceRequest.input.options.imageMode,'source');assert.equal(sourceRequest.input.options.imageRelease,undefined);
     const sourcePlan=await execute(`document.querySelector('.desktop-ssh-plan').textContent`);
+    assert.ok(sourcePlan.includes(separate.publicOrigin));
+    assert.ok(sourcePlan.includes('контейнер Docker edge-proxy'));
+    assert.ok(sourcePlan.includes('TCP 80, 8444, 3478'));
+    assert.ok(sourcePlan.includes('http://meet.example.com/.well-known/acme-challenge/'));
+    assert.ok(sourcePlan.includes('/var/lib/meetspace-acme/meet.example.com/.well-known/acme-challenge/'));
+    assert.ok(!sourcePlan.includes('127.0.0.1:19081'));
     assert.match(sourcePlan,/Сборка из исходного кода/);assert.match(sourcePlan,/SHA-256 исходного кода/);assert.doesNotMatch(sourcePlan,/Размер образов|SHA-256 архива образов/);
     await click('#desktop-ssh-plan-consent');await click('#desktop-ssh-acme-consent');await click('#desktop-ssh-docker-consent');
     await clickText('Установить MeetSpace');await visible('Соединение прервано');
@@ -471,7 +499,8 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
     statusReply='completed';
     await clickText('Проверить состояние');await visible('Ваше пространство готово.');
     assert.equal(await isDisabled('Подключиться к MeetSpace'),false);
-    const connectedProfile={id:'f'.repeat(32),origin:'https://meet.example.com',label:'meet.example.com',version:'v1.2.3',commit:'b'.repeat(40),lastCheckedAt:new Date().toISOString()};
+    assert.equal(await execute("document.querySelector('.desktop-ssh-result-address strong').textContent"),separate.publicOrigin);
+    const connectedProfile={id:'f'.repeat(32),origin:separate.publicOrigin,label:'meet.example.com:8444',version:'v1.2.3',commit:'b'.repeat(40),lastCheckedAt:new Date().toISOString()};
     let savedProfiles=0,selectedProfiles=0,authRequests=0;
     ipcMain.removeHandler('meetspace:servers:probe');
     ipcMain.handle('meetspace:servers:probe',(event,origin)=>{
@@ -500,7 +529,8 @@ const output = path.resolve(__dirname,'../artifacts/ssh-installer-images-2026102
     await clickText('Подключиться к MeetSpace');await visible('Подготовим безопасный вход');
     assert.equal(savedProfiles,1);assert.equal(selectedProfiles,1);
     assert.equal(authRequests,0);assert.equal(calls.filter(c=>c.action==='apply').length,2);
-    assert.match(await execute("document.querySelector('.desktop-storage-gate').textContent"),/https:\/\/meet\.example\.com/);
+    assert.ok((await execute("document.querySelector('.desktop-storage-gate').textContent")).includes(separate.publicOrigin));
+    checks.push('Shared Nginx uses the confirmed local proxy port. A separate HTTPS port persists across recovery, completion, probing and saving the selected profile.');
     assert.equal(await execute("!!document.querySelector('#email, #password')"),false,'Account form cannot collect credentials before OS encryption is available');
     await capture('ssh-connected-storage-locked-1440-light',{width:1440,height:1000,selector:'.desktop-storage-gate'});
     await clickText('Проверить хранилище');await visible('Подключение к серверу сохранено.');

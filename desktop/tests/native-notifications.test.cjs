@@ -329,6 +329,28 @@ test("unsupported or failed OS notifications leave feed processing safe", () => 
   assert.equal(failed.routes.length, 0);
 });
 
+test("delivery failures are visible until a successful show, without retaining events across accounts", () => {
+  const f = fixture();
+  assert.equal(f.notifier.deliveryFailed, false);
+  f.notifier.observe(f.notice());
+  const first = f.shown[0];
+  first.emit("failed", {}, "private OS diagnostics");
+  assert.equal(f.notifier.deliveryFailed, true);
+  assert.deepEqual(first.eventNames(), []);
+  first.emit("show");
+  assert.equal(f.notifier.deliveryFailed, true);
+  f.notifier.observe(f.notice());
+  f.shown[1].emit("show");
+  assert.equal(f.notifier.deliveryFailed, false);
+  f.shown[1].emit("failed");
+  assert.equal(f.notifier.deliveryFailed, true);
+  f.notifier.setIdentity({ profileId: profile, userId: other });
+  assert.equal(f.notifier.deliveryFailed, false);
+  const unavailable = fixture({ create() { throw new Error("unavailable"); } });
+  unavailable.notifier.observe(unavailable.notice());
+  assert.equal(unavailable.notifier.deliveryFailed, true);
+});
+
 test("notification bursts and unread snapshots stay bounded; malformed counts cannot alter state", () => {
   const f = fixture();
   for (let index = 0; index < 600; index++) f.notifier.observe(f.notice());
@@ -496,3 +518,67 @@ for (const type of ["direct", "group"]) {
     assert.equal(sounds.length, 3, "logged-out identity cannot ring");
   });
 }
+
+test("terminal notification events release only the notice's own callbacks", () => {
+  const f = fixture();
+  const external = () => {};
+  for (let index = 0; index < 100; index++) {
+    f.notifier.observe(f.notice());
+    const handle = f.shown.at(-1);
+    handle.on("close", external);
+    // Include eviction at MAX_VISIBLE and disposal without an OS event.
+    if (index % 4 !== 3) handle.emit(["click", "close", "failed"][index % 4]);
+  }
+  f.notifier.dispose();
+  const routes = f.routes.length, unreadUpdates = f.unread.length;
+  assert.equal(f.shown.length, 100);
+  const retained = f.shown.reduce((sum, h) => sum + h.listenerCount("click") +
+    h.listenerCount("close") - h.listenerCount("close", external) + h.listenerCount("failed"), 0);
+  assert.equal(retained, 0, "retained handles must not capture the notification service");
+  for (const handle of f.shown) {
+    assert.deepEqual(handle.listeners("close"), [external]);
+    handle.emit("click");
+  }
+  f.notifier.dispose();
+  assert.equal(f.routes.length, routes);
+  assert.equal(f.unread.length, unreadUpdates, "dispose is idempotent");
+});
+
+for (const type of ["conversation.read.updated", "conversation.history.cleared"]) {
+  test(type + " closes only the target and ignores a future replay cutoff", () => {
+    const f = fixture();
+    f.notifier.observe(f.notice());
+    f.notifier.observe(f.notice({}, { conversationId: other }));
+    const data = type === "conversation.read.updated"
+      ? { state: { unreadCount: 0 } }
+      : { userId: user };
+    const future = f.account(type, data);
+    future.timestamp = new Date(Date.parse(future.timestamp) + 30_001).toISOString();
+    f.notifier.observeAccount(future);
+    assert.deepEqual(f.shown.map(handle => handle.closed), [true, false]);
+    f.advance(1);
+    f.notifier.observe(f.notice());
+    assert.equal(f.shown.length, 3);
+    f.notifier.observeAccount(f.account(type, data));
+    f.notifier.observe(f.notice());
+    assert.equal(f.shown.length, 3, "a different message at the read cutoff stays hidden");
+    assert.equal(f.shown[1].closed, false);
+    f.advance(1);
+    f.notifier.observe(f.notice());
+    assert.equal(f.shown.length, 4);
+  });
+}
+
+test("a partial read receipt closes only the acknowledged message until the conversation gets focus", () => {
+  const f = fixture();
+  const first = f.notice();
+  f.notifier.observe(first);
+  f.notifier.observe(f.notice());
+  f.notifier.observeAccount(f.account("conversation.read.updated", {
+    state: { lastReadMessageId: first.data.notification.payload.messageId, unreadCount: 1 },
+  }));
+  assert.deepEqual(f.shown.map(handle => handle.closed), [true, false]);
+  f.setFocused(true);
+  f.notifier.setContext({ route: "/personal/" + conversation, soundEnabled: true });
+  assert.equal(f.shown[1].closed, true);
+});

@@ -79,11 +79,17 @@ async function run() {
     }
     assert.ok(appPath,'packaged ASAR entry loaded');
     if(format!=='AppImage')assert.equal(appPath,'/opt/meetspace-desktop-test/resources/app.asar/dist/entry.js');
+    // The entry can be loaded before Electron allows BrowserWindow queries.
+    // The inspector request already has a deadline, including the awaited promise.
+    assert.equal(await evaluate(`process.getBuiltinModule('module').createRequire(${JSON.stringify(executable)})('electron').app.whenReady().then(()=>true)`),true);
     let snapshot;
     while(Date.now()<until&&!exited) {
       snapshot=await inspect("return {packaged:app.isPackaged,name:app.getName(),version:app.getVersion(),appPath:app.getAppPath(),userData:app.getPath('userData'),noSandbox:app.commandLine.hasSwitch('no-sandbox'),window:window?{loading:window.webContents.isLoading(),url:window.webContents.getURL(),preferences:window.webContents.getLastWebPreferences()}:null};");
-      if(snapshot.window&&!snapshot.window.loading)break;await sleep(150);
+      // A new BrowserWindow may still have an empty URL before loadURL starts.
+      if(snapshot.window?.url.startsWith('app://')&&!snapshot.window.loading)break;
+      await sleep(150);
     }
+    assert.ok(snapshot?.window&&!snapshot.window.loading,'packaged window finished loading');
     assert.equal(snapshot.packaged,true);assert.equal(snapshot.noSandbox,false);assert.equal(snapshot.name,'MeetSpace Test');
     assert.equal(snapshot.version,require('../package.json').version);
     assert.ok(snapshot.userData.startsWith(environment.XDG_CONFIG_HOME+'/'));

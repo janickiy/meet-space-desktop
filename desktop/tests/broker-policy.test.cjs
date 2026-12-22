@@ -458,3 +458,504 @@ test("profile avatar uses authenticated bounded image bytes and private photo re
     assert.throws(() => validateApiPath(method, '/api/v1'+resource));
   }
 });
+
+test("failed server selection preserves the saved origin, generation and active session until retry", async t => {
+  const { broker, storageDir, login, events } = await setup(t);
+  const marker = await login();
+  const before = await broker.addServer({ origin: "https://second.invalid" });
+  const secondId = before.items[1].id;
+  const file = path.join(storageDir, "servers.json");
+  const count = events.length;
+  // A directory in the temporary fixture makes atomic replacement fail on all OSes.
+  await fs.rename(file, file + ".backup");
+  await fs.mkdir(file);
+  await assert.rejects(broker.selectServer(secondId));
+  assert.deepEqual(broker.serversState(), before);
+  assert.equal(broker.nativeIdentity(marker).origin, "https://test.invalid");
+  assert.equal(events.length, count);
+  await fs.rmdir(file);
+  await fs.rename(file + ".backup", file);
+  const selected = await broker.selectServer(secondId);
+  assert.equal(selected.generation, before.generation + 1);
+  assert.equal(JSON.parse(await fs.readFile(file, "utf8")).selectedId, secondId);
+  assert.throws(() => broker.nativeIdentity(marker), /authentication_required/);
+});
+
+test("profile edits and removals are published only after servers.json is saved", async t => {
+  const { broker, storageDir, login, events } = await setup(t);
+  const token = await login();
+  const before = broker.serversState();
+  const file = path.join(storageDir, "servers.json");
+  await fs.rename(file, file + ".backup");
+  await fs.mkdir(file);
+  await assert.rejects(broker.addServer({ origin: "https://test.invalid", label: "Renamed" }));
+  assert.deepEqual(broker.serversState(), before);
+  await assert.rejects(broker.addServer({ origin: "https://another.invalid" }));
+  assert.deepEqual(broker.serversState(), before);
+  await assert.rejects(broker.removeServer(before.selectedId));
+  assert.throws(() => broker.nativeIdentity(token), /authentication_required/);
+  const state = { ...before, generation: before.generation + 1 };
+  assert.deepEqual(broker.serversState(), state);
+  assert.deepEqual(events.at(-1), { kind: "servers", type: "changed", state });
+});
+
+test("a completed account deletion cannot sign out a newly selected server during local cleanup", async t => {
+  const { broker, http, login } = await setup(t, { handle: (request, resource) => {
+    if (resource === "/api/v1/auth/me" && request.method === "DELETE") return json(200, { status: "success" });
+  } });
+  const token = await login();
+  const second = (await broker.addServer({ origin: "https://second.invalid" })).items[1];
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const logout = broker.vault.logout.bind(broker.vault);
+  broker.vault.logout = async (...args) => {
+    await logout(...args);
+    entered.resolve();
+    await resume.promise;
+  };
+  const deletion = http("/auth/me", { method: "DELETE", token });
+  const settled = Promise.allSettled([deletion]);
+  await entered.promise;
+  await broker.selectServer(second.id);
+  const next = await login();
+  resume.resolve();
+  const [result] = await settled;
+  assert.equal(broker.nativeIdentity(next).origin, second.origin);
+  assert.equal(result.status, "rejected");
+  assert.match(result.reason.message, /stale_request/);
+});
+
+test("confirmed account deletion clears the current session even on a vault write error", async t => {
+  const encryption = cipher();
+  const { broker, http, login, events } = await setup(t, { cipher: encryption, handle: (request, resource) => {
+    if (resource === "/api/v1/auth/me" && request.method === "DELETE") return json(200, { status: "success" },
+      { "set-cookie": [setCookie("meetrix_session", "", "; Max-Age=0")] });
+  } });
+  const token = await login();
+  encryption.encrypt = () => { throw Error("unavailable"); };
+  await assert.rejects(http("/auth/me", { method: "DELETE", token }), /secure_storage_unavailable/);
+  assert.throws(() => broker.nativeIdentity(token), /authentication_required/);
+  assert.equal(broker.serversState().storageAvailable, false);
+  assert.deepEqual(events.at(-1), { kind: "servers", type: "changed", state: broker.serversState() });
+});
+
+test("removing a selected server notifies the renderer even if credential storage fails", async t => {
+  const encryption = cipher();
+  const { broker, login, events } = await setup(t, { cipher: encryption });
+  const token = await login();
+  const before = broker.serversState();
+  encryption.encrypt = () => { throw Error("unavailable"); };
+  await assert.rejects(broker.removeServer(before.selectedId), /secure_storage_unavailable/);
+  assert.throws(() => broker.nativeIdentity(token), /authentication_required/);
+  const state = { ...before, generation: before.generation + 1, storageAvailable: false };
+  assert.deepEqual(broker.serversState(), state);
+  assert.deepEqual(events.at(-1), { kind: "servers", type: "changed", state });
+});
+
+for (const status of [200, 204]) test(`account deletion clears local authorization on ${status} without a JSON body`, async t => {
+  const { broker, login, http, events } = await setup(t, { handle: (request, resource) => {
+    if (resource === "/api/v1/auth/me" && request.method === "DELETE")
+      return { status, headers: {}, body: new Uint8Array() };
+  } });
+  const token = await login();
+  const before = broker.serversState();
+  const deletion = http("/auth/me", { method: "DELETE", token });
+  if (status === 204) {
+    assert.equal((await deletion).status, 204);
+    assert.deepEqual(broker.serversState(), before);
+  } else {
+    await assert.rejects(deletion, /invalid_response/);
+    const state = { ...before, generation: before.generation + 1 };
+    assert.deepEqual(events.at(-1), { kind: "servers", type: "changed", state });
+  }
+  assert.throws(() => broker.nativeIdentity(token), /authentication_required/);
+  assert.equal(broker.vault.header(before.selectedId, "/api/v1/auth/refresh"), "");
+});
+
+test("login queued while removing its selected profile never restores a forgotten session", async t => {
+  const { broker, login, calls } = await setup(t);
+  await login();
+  const id = broker.serversState().selectedId;
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const remove = broker.vault.remove.bind(broker.vault);
+  broker.vault.remove = async profile => {
+    await remove(profile);
+    entered.resolve();
+    await resume.promise;
+  };
+  const removal = broker.removeServer(id);
+  await entered.promise;
+  const queued = login();
+  resume.resolve();
+  const [removed, signedIn] = await Promise.allSettled([removal, queued]);
+  assert.equal(removed.status, "fulfilled");
+  assert.equal(signedIn.status, "rejected");
+  assert.equal(calls.filter(request => request.url.endsWith("/auth/login")).length, 1);
+  assert.equal(broker.serversState().selectedId, null);
+});
+
+test("teardown bounds both broker queues and cancels pending work before a blocked write completes", async t => {
+  const { broker } = await setup(t);
+  const original = broker.profiles.persist.bind(broker.profiles);
+  const gate = Promise.withResolvers(), started = Promise.withResolvers();
+  let writes = 0;
+  broker.profiles.persist = async (...args) => {
+    writes++;
+    started.resolve();
+    await gate.promise;
+    await original(...args);
+  };
+  const id = broker.serversState().selectedId;
+  const active = broker.addServer({ origin: "https://second.invalid" });
+  await started.promise;
+  const settled = [];
+  const pending = Array.from({ length: 100 }, () => broker.removeServer(id)
+    .then(() => settled.push("removed"), error => settled.push(error.message)));
+  await new Promise(resolve => setImmediate(resolve));
+  const limited = settled.length;
+  broker.dispose();
+  broker.dispose();
+  await new Promise(resolve => setImmediate(resolve));
+  const cancelledOrRejected = settled.length;
+  gate.resolve();
+  await Promise.all([active, ...pending]);
+  assert.deepEqual({ limited, cancelledOrRejected, writes }, { limited: 37, cancelledOrRejected: 100, writes: 1 });
+  assert.equal(settled.filter(e => e === "stale_request").length, 63);
+  assert.equal(broker.serversState().selectedId, id);
+  await assert.rejects(broker.selectServer(id), /stale_request/);
+});
+
+test("broker caps queued reads, releases capacity after failures and tolerates a subsequent reset", async t => {
+  const { broker } = await setup(t);
+  const batch = await Promise.allSettled(Array.from({ length: 100 }, () => broker.listServers()));
+  assert.equal(batch.filter(r => r.reason?.message === "request_limit").length, 36);
+  assert.equal(batch.filter(r => r.status === "fulfilled").length, 64);
+  await assert.rejects(broker.selectServer("missing"), /server_not_found/);
+  const pending = [broker.listServers(), broker.listServers()];
+  broker.resetConnections();
+  const results = await Promise.allSettled(pending);
+  assert.equal(results.at(-1).reason?.message, "stale_request");
+  assert.ok((await broker.listServers()).selectedId);
+});
+
+test("100 remote and explicit closes detach broker callbacks, preserving transport observers", async t => {
+  const { broker, sockets, login } = await setup(t);
+  const token = await login(), id = randomUUID();
+  const observer = () => {};
+  for (let i = 0; i < 100; ++i) {
+    await broker.socketOpen({ id, kind: "account", token });
+    const socket = sockets.at(-1);
+    socket.on("message", observer);
+    if (i % 2) {
+      socket.terminate = () => socket.emit("error", new Error("handshake cancelled"));
+      broker.socketClose(id);
+      broker.socketClose(id);
+    }
+    socket.emit("close", 1000, Buffer.alloc(0));
+    assert.ok(socket.listeners("message").includes(observer));
+  }
+  const retained = sockets.reduce((n, socket) => n + socket.eventNames().reduce((sum, event) =>
+    sum + socket.listenerCount(event), 0) - 1, 0);
+  assert.equal(retained, 0);
+});
+
+test("late WebSocket send failure cannot reach a new conference using the same request id", async t => {
+  const { broker, sockets, login, events } = await setup(t);
+  const token = await login(), id = randomUUID();
+  const request = { id, kind: "conference", conferenceId: OTHER, token };
+  await broker.socketOpen(request);
+  let complete;
+  Object.assign(sockets[0], { readyState: 1, bufferedAmount: 0, send: (_, cb) => { complete = cb; } });
+  broker.socketSend(id, JSON.stringify({ version: 1, id: USER, conferenceId: OTHER, type: "media.leave", timestamp: new Date().toISOString() }));
+  broker.socketClose(id);
+  await broker.socketOpen(request);
+  const before = events.length;
+  complete(new Error("delayed"));
+  assert.equal(events.length, before);
+});
+
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+const recoveryHeader = "x-meetspace-auth-recovery";
+test("401 recovery: never replay a write and do not trust a remote recovery header", async t => {
+  let writes = 0;
+  const { http, login } = await setup(t, { handle(request, resource) {
+    if (resource.endsWith("/conferences")) return json(++writes === 1 ? 401 : 201, {}, { [recoveryHeader]: "expired" });
+  } });
+  const token = await login();
+  const response = await http("/conferences", { token, body: { title: "fixture" } });
+  assert.equal(writes, 1);
+  assert.equal(response.status, 401);
+  assert.equal(response.headers[recoveryHeader], "attempted");
+});
+
+test("401 recovery: final GET failure identifies exhausted and expired recovery", async t => {
+  let expired = false, reads = 0;
+  const { http, login } = await setup(t, { handle(request, resource) {
+    if (resource.endsWith("/conferences")) { reads++; return json(401, {}, { [recoveryHeader]: "expired" }); }
+    if (resource.endsWith("/auth/refresh") && expired) return json(401, {});
+  } });
+  const request = { token: await login(), method: "GET" };
+  assert.equal((await http("/conferences", request)).headers[recoveryHeader], "attempted");
+  assert.equal(reads, 2);
+  expired = true;
+  assert.equal((await http("/conferences", request)).headers[recoveryHeader], "expired");
+  assert.equal(reads, 3);
+});
+
+test("401 recovery: delayed GET uses the already renewed identity even with identical JWT bytes", async t => {
+  const lag = Promise.withResolvers();
+  let reads = 0, renewals = 0;
+  const { http, login } = await setup(t, { async handle(request, resource) {
+    if (resource.endsWith("/auth/refresh")) renewals++;
+    if (resource.endsWith("/conferences")) {
+      const n = ++reads;
+      if (n === 1) await lag.promise;
+      return json(n <= 2 ? 401 : 200, {});
+    }
+  } });
+  const request = { token: await login(), method: "GET" };
+  const late = http("/conferences", request);
+  const first = await http("/conferences", request);
+  lag.resolve();
+  assert.equal(first.status, 200);
+  assert.equal((await late).status, 200);
+  assert.equal(renewals, 1);
+  assert.equal(reads, 4);
+});
+
+test("401 recovery: cancelling the initiator releases it immediately and preserves the other waiters", async t => {
+  const release = Promise.withResolvers(), entered = Promise.withResolvers();
+  let reads = 0, renewals = 0;
+  const { broker, http, login } = await setup(t, { async handle(request, resource) {
+    if (resource.endsWith("/auth/refresh")) { renewals++; entered.resolve(request.signal); await release.promise; }
+    if (resource.endsWith("/conferences")) return json(++reads <= 4 ? 401 : 200, {});
+  } });
+  const token = await login(), ids = Array.from({ length: 4 }, () => randomUUID());
+  let cancelled = 0;
+  const jobs = ids.map(id => http("/conferences", { token, id, method: "GET" }).catch(e => { cancelled++; return e.message; }));
+  const signal = await entered.promise;
+  await nextTurn();
+  broker.cancel(ids[0]); broker.cancel(ids[2]);
+  await nextTurn();
+  const beforeRelease = [cancelled, signal.aborted];
+  release.resolve();
+  const results = await Promise.all(jobs);
+  assert.deepEqual(beforeRelease, [2, false]);
+  assert.deepEqual(results.map(r => r.status ?? r), ["stale_request", 200, "stale_request", 200]);
+  assert.equal(renewals, 1);
+  assert.equal(reads, 6);
+});
+
+test("401 recovery: explicit and implicit refresh of the same account share one exchange", async t => {
+  const release = Promise.withResolvers(), entered = Promise.withResolvers();
+  let reads = 0, renewals = 0;
+  const { http, login } = await setup(t, { async handle(request, resource) {
+    if (resource.endsWith("/auth/refresh")) { renewals++; entered.resolve(); await release.promise; }
+    if (resource.endsWith("/conferences")) return json(++reads === 1 ? 401 : 200, {});
+  } });
+  const token = await login();
+  const get = http("/conferences", { token, method: "GET" });
+  await entered.promise;
+  const explicit = [1, 2].map(() => http("/auth/refresh", { body: { userId: USER } }));
+  release.resolve();
+  assert.equal((await get).status, 200);
+  for (const result of await Promise.all(explicit)) assert.equal(result.body.accessToken, token);
+  assert.equal(renewals, 1);
+});
+
+test("401 recovery: bootstrap refresh is shared and keeps its waiters across identity initialization", async t => {
+  const { http, calls } = await setup(t);
+  const results = await Promise.allSettled([1, 2].map(() => http("/auth/refresh", { body: {} })));
+  assert.deepEqual(results.map(r => r.value?.status), [200, 200]);
+  assert.equal(results[0].value.body.accessToken, results[1].value.body.accessToken);
+  assert.equal(calls.filter(r => r.url.endsWith("/auth/refresh")).length, 1);
+});
+
+test("401 recovery: an unexpected account cannot replace the original identity", async t => {
+  const { broker, http, login } = await setup(t, { handle(request, resource) {
+    if (resource.endsWith("/auth/refresh")) return json(200, { user: { id: OTHER }, accessToken: JWT, expiresIn: 100 });
+  } });
+  const token = await login();
+  await assert.rejects(http("/conferences", { method: "GET", token }), /invalid_response/);
+  assert.equal(broker.nativeIdentity(token).userId, USER);
+});
+
+test("401 recovery: switch server during an in-flight refresh aborts every waiter and drops its late response", async t => {
+  const release = Promise.withResolvers(), entered = Promise.withResolvers();
+  const { broker, http, login } = await setup(t, { async handle(request, resource) {
+    if (resource.endsWith("/auth/refresh")) { entered.resolve(request.signal); await release.promise; }
+  } });
+  const token = await login();
+  const state = await broker.addServer({ origin: "https://second.invalid", label: "Second" });
+  const results = Promise.allSettled([1, 2].map(() => http("/conferences", { method: "GET", token })));
+  const signal = await entered.promise;
+  const change = broker.selectServer(state.items.find(s => s.origin === "https://second.invalid").id);
+  await change;
+  release.resolve();
+  assert.ok(signal.aborted);
+  assert.deepEqual((await results).map(r => r.reason?.message), ["stale_request", "stale_request"]);
+  assert.throws(() => broker.nativeIdentity(token), /authentication_required/);
+});
+
+test("late IPC callbacks cannot publish progress or headers under a recycled id", async t => {
+  const gate = Promise.withResolvers();
+  const { broker, calls, events, login, http } = await setup(t, { async handle(request) {
+    if (request.onUploadProgress || request.onChunk) { await gate.promise; return json(200, {}); }
+  } });
+  const token = await login(), id = randomUUID();
+  const upload = () => http("/auth/me/avatar", { token, id, method: "PUT", contentType: "image/png", bytes: new Uint8Array([5]) });
+  const old = upload().catch(e => e.message);
+  const oldProgress = calls.at(-1).onUploadProgress;
+  broker.resetConnections();
+  const fresh = upload();
+  oldProgress(1, 1);
+  const streamId = randomUUID();
+  await broker.streamOpen({ id: streamId, token });
+  const staleHeaders = calls.at(-1).onHeaders;
+  broker.streamClose(streamId);
+  await broker.streamOpen({ id: streamId, token });
+  try { staleHeaders(200, { "content-type": "text/event-stream" }); } catch (e) { assert.match(e.message, /stale_request/); }
+  const leaked = events.filter(e => e.kind === "progress" || e.type === "headers").length;
+  gate.resolve();
+  assert.equal(await old, "stale_request");
+  assert.equal((await fresh).status, 200);
+  assert.equal(leaked, 0);
+});
+
+test("WSS heartbeat: pong keeps the socket alive, a silent peer closes once and all timers detach", async t => {
+  const { broker, sockets, events, login } = await setup(t);
+  const token = await login(), id = randomUUID();
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  await broker.socketOpen({ id, token, kind: "account" });
+  const socket = sockets[0];
+  let pings = 0, terminated = 0;
+  socket.ping = () => { pings++; };
+  socket.terminate = () => { terminated++; };
+  socket.emit("open");
+  t.mock.timers.tick(25000);
+  assert.equal(pings, 1);
+  socket.emit("pong");
+  t.mock.timers.tick(25000);
+  assert.equal(pings, 2);
+  assert.equal(terminated, 0);
+  t.mock.timers.tick(25000);
+  socket.emit("close", 1006, Buffer.alloc(0));
+  t.mock.timers.tick(100000);
+  assert.equal(terminated, 1);
+  assert.equal(pings, 2);
+  assert.equal(socket.listenerCount("pong"), 0);
+  assert.deepEqual(events.filter(e => e.id === id && e.type === "close").map(e => e.code), [1006]);
+});
+
+test("401 recovery: old credential reflections are removed even after the broker rotates its token", async t => {
+  const { http, login } = await setup(t, { handle(request, resource) {
+    if (resource.endsWith("/auth/refresh")) return json(200, { user: { id: USER }, accessToken: "rotated-" + JWT.slice(20), expiresIn: 100 });
+    if (resource.endsWith("/conferences")) return json(401, { message: JWT }, { "retry-after": JWT });
+  } });
+  const result = await http("/conferences", { token: await login(), body: {} });
+  assert.equal(JSON.stringify(result).includes(JWT), false);
+});
+
+test("401 recovery: last cancellation releases refresh and a replacement cannot join the abandoned flight", async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let attempts = 0;
+  const { http, login, broker } = await setup(t, { async handle(request, resource) {
+    if (resource.endsWith("/auth/refresh") && ++attempts === 1) { entered.resolve(request.signal); await release.promise; }
+  } });
+  const token = await login(), id = randomUUID();
+  const pending = http("/auth/refresh", { id, body: { userId: USER } }).catch(e => e.message);
+  const signal = await entered.promise;
+  broker.cancel(id);
+  const replacement = http("/auth/refresh", { body: { userId: USER } });
+  release.resolve();
+  assert.ok(signal.aborted);
+  assert.equal(await pending, "stale_request");
+  assert.equal((await replacement).body.accessToken, token);
+  assert.equal(attempts, 2);
+});
+
+test("401 recovery: logout wins against a delayed renewal and all of its waiters", async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const { http, login, broker } = await setup(t, { async handle(request, resource) {
+    if (resource.endsWith("/auth/refresh")) { entered.resolve(request.signal); await release.promise; }
+  } });
+  const token = await login();
+  const pending = Promise.allSettled([1, 2].map(() => http("/conferences", { token, method: "GET" })));
+  const signal = await entered.promise;
+  await http("/auth/logout", { token, body: { userId: USER } });
+  release.resolve();
+  assert.ok(signal.aborted);
+  assert.deepEqual((await pending).map(result => result.reason?.message), ["stale_request", "stale_request"]);
+  // The encrypted revocation queue persists asynchronously after logout.
+  const limit = Date.now() + 2000;
+  while (broker.revoking.size && Date.now() < limit) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(broker.revoking.size, 0);
+  assert.throws(() => broker.nativeIdentity(token), /authentication_required/);
+});
+
+test("401 recovery: GET retry rebuilds both cookie and bearer after rotation", async t => {
+  const sent = [];
+  const { http, login } = await setup(t, { handle(request, resource) {
+    if (resource.endsWith("/auth/refresh"))
+      return json(200, { user: { id: USER }, accessToken: "new-" + JWT, expiresIn: 100 },
+        { "set-cookie": [setCookie("meetrix_session", SECRET2)] });
+    if (resource.endsWith("/auth/me") && request.headers.Authorization) {
+      sent.push(request.headers);
+      return json(sent.length === 1 ? 401 : 200, {});
+    }
+  } });
+  assert.equal((await http("/auth/me", { token: await login(), method: "GET" })).status, 200);
+  assert.equal(sent.length, 2);
+  assert.ok(sent[0].Cookie.includes("meetrix_session=" + SECRET));
+  assert.ok(sent[1].Authorization === "Bearer new-" + JWT);
+  assert.ok(sent[1].Cookie.includes("meetrix_session=" + SECRET2));
+});
+
+test("401 recovery: superseded avatar response cannot clear the new session cookie", async t => {
+  const { broker, http, login } = await setup(t, { handle(request, resource) {
+    if (resource.endsWith("/auth/refresh"))
+      return json(200, { user: { id: USER }, accessToken: JWT, expiresIn: 100 },
+        { "set-cookie": [setCookie("meetrix_session", SECRET2)] });
+    if (resource.endsWith("/auth/me/avatar"))
+      return json(401, {}, { "set-cookie": ["meetrix_session=; Path=/api/v1/auth; Secure; HttpOnly; SameSite=Lax; Max-Age=0"] });
+  } });
+  const result = await http("/auth/me/avatar", { token: await login(), method: "PUT",
+    bytes: Uint8Array.of(1), contentType: "image/png" });
+  assert.equal(result.status, 401);
+  assert.ok(broker.vault.header(broker.serversState().selectedId, "/api/v1/auth/refresh").includes("meetrix_session=" + SECRET2));
+});
+
+test("SSE expiry: a rejected refresh reaches renderer as terminal 401, while 503 stays retryable", async t => {
+  for (const status of [401, 503]) {
+    const { broker, events, login } = await setup(t, { handle(request, resource) {
+      if (resource.endsWith("/auth/refresh")) return json(status, {});
+      if (resource.endsWith("/notifications/events")) request.onHeaders(401, {});
+    } });
+    const id = randomUUID();
+    await broker.streamOpen({ id, token: await login() });
+    const deadline = Date.now() + 2000;
+    while (broker.streams.size && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+    const received = events.filter(e => e.id === id);
+    if (status === 401) {
+      assert.deepEqual(received.map(e => e.type), ["headers", "end"]);
+      assert.equal(received[0].status, 401);
+      assert.equal(received[0].headers[recoveryHeader], "expired");
+    } else {
+      assert.deepEqual(received.map(e => e.type), ["error"]);
+      assert.equal(received[0].error.code, "stream_unavailable");
+    }
+  }
+});
+
+test("WSS ticket: transient refresh failure must not look like permanent credential rejection", async t => {
+  for (const status of [401, 503]) {
+    const { broker, login, calls } = await setup(t, { handle(request, resource) {
+      if (resource.endsWith("/auth/refresh")) return json(status, {});
+      if (resource.endsWith("/ws-ticket")) return json(401, {});
+    } });
+    const token = await login();
+    await assert.rejects(broker.socketOpen({ id: randomUUID(), token, kind: "account" }),
+      status === 401 ? /authentication_required/ : /socket_unavailable/);
+    assert.equal(calls.filter(r => r.url.endsWith("/auth/refresh")).length, 1);
+    assert.equal(broker.sockets.size, 0);
+  }
+});

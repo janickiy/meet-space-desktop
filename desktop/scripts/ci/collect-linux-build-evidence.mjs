@@ -1,8 +1,8 @@
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
-import {spawnSync} from 'node:child_process';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {sourceInputs,sha256} from './source-inputs.mjs';
+import {sourceInputs} from './source-inputs.mjs';
+import {collectSboms} from './collect-sboms.mjs';
 
 const repository=fileURLToPath(new URL('../../..',import.meta.url));
 const output=path.resolve(process.argv[2]||'desktop/artifacts/linux-ci');
@@ -14,17 +14,7 @@ const after=await sourceInputs(repository,true);
 if(before.sourceTreeSha256!==after.sourceTreeSha256||before.sourceCommit!==after.sourceCommit)
   throw Error('Build source changed after CI input capture');
 await mkdir(output,{recursive:true});
-const sboms=[];
-for(const workspace of ['frontend','desktop'])for(const scope of ['production','all']) {
-  const result=spawnSync('npm',['sbom','--sbom-format','cyclonedx',...(scope==='production'?['--omit','dev']:[])],
-    {cwd:path.join(repository,workspace),encoding:'utf8',maxBuffer:32*1024*1024});
-  if(result.error||result.status!==0)throw Error('Cannot generate Linux dependency SBOM');
-  const bom=JSON.parse(result.stdout);
-  if(bom.bomFormat!=='CycloneDX')throw Error('Invalid SBOM');
-  const filename=`${workspace}-${scope}.cdx.json`,bytes=JSON.stringify(bom,null,2)+'\n';
-  await writeFile(path.join(output,filename),bytes,{flag:'wx'});
-  sboms.push({file:filename,sha256:sha256(bytes)});
-}
+const sboms=await collectSboms(repository,output);
 await writeFile(path.join(output,'build-inputs.json'),JSON.stringify({schemaVersion:1,platform:process.platform,
   arch,node:process.version,glibcBuildRuntime:process.report.getReport().header.glibcVersionRuntime,
   sourceCommit:after.sourceCommit,sourceTreeSha256:after.sourceTreeSha256,sourceDirty:false,

@@ -1406,7 +1406,29 @@
   line-height: 1.6;
 }
 .desktop-ssh-check-status {
-  font-size: calc(9px * var(--text-scale));
+  font-size: calc(11px * var(--text-scale));
+}
+.desktop-ssh-network-plan,
+.desktop-ssh-installer .desktop-foundation-description,
+.desktop-ssh-current-phase p {
+  overflow-wrap: anywhere;
+}
+.desktop-ssh-network-plan > strong {
+  display: block;
+  font-size: calc(16px * var(--text-scale));
+}
+.desktop-ssh-network-plan p {
+  margin: 8px 0 0;
+  line-height: 1.65;
+}
+.desktop-ssh-network-plan code {
+  color: var(--text);
+}
+.desktop-ssh-preflight:focus {
+  outline: none;
+}
+.desktop-ssh-preflight .desktop-ssh-checks {
+  margin-top: 12px;
 }
 .desktop-ssh-actions {
   gap: 10px;

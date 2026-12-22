@@ -34,7 +34,8 @@ export class ServerProfiles {
     if (!profile) throw new Error("server_not_selected");
     return profile;
   }
-  async save(): Promise<void> {
-    await atomicWrite(this.filename, JSON.stringify({ items: this.items, selectedId: this.selectedId }));
+  /** Persist a candidate snapshot before the broker publishes its selection and identity together. */
+  async persist(items: DesktopServerProfile[], selectedId: string | null): Promise<void> {
+    await atomicWrite(this.filename, JSON.stringify({ items, selectedId }));
   }
 }

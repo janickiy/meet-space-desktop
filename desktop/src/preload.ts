@@ -11,6 +11,15 @@ async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
   throw { code: result.error.code, message: result.error.message };
 }
 
+function subscribe<T>(
+  channel: "meetspace:display-capture" | "meetspace:transport" | "meetspace:route",
+  handler: (value: T) => void,
+): () => void {
+  const listener = (_event: unknown, value: T) => handler(value);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
+
 // Sandboxed preload is self-contained: only the Electron import exists at runtime.
 const bridge: DesktopBridge = {
   bridgeVersion: 6,
@@ -50,25 +59,20 @@ const bridge: DesktopBridge = {
   cancelDisplaySource: (id) => invoke("meetspace:display:cancel", id),
   onDisplayCaptureEvent(handler) {
     if (typeof handler !== "function") throw new TypeError("A capture listener is required");
-    const listener = (_event: unknown, value: DesktopDisplayCaptureEvent) => handler(value);
-    ipcRenderer.on("meetspace:display-capture", listener);
-    return () => ipcRenderer.removeListener("meetspace:display-capture", listener);
+    return subscribe<DesktopDisplayCaptureEvent>("meetspace:display-capture", handler);
   },
   onTransportEvent(handler) {
     if (typeof handler !== "function") throw new TypeError("A transport listener is required");
-    const listener = (_event: unknown, value: DesktopTransportEvent) => handler(value);
-    ipcRenderer.on("meetspace:transport", listener);
-    return () => ipcRenderer.removeListener("meetspace:transport", listener);
+    return subscribe<DesktopTransportEvent>("meetspace:transport", handler);
   },
   onRoute(handler) {
     if (typeof handler !== "function")
       throw new TypeError("A route listener is required");
-    const listener = (_event: unknown, route: unknown) => {
+    const unsubscribe = subscribe<unknown>("meetspace:route", route => {
       if (typeof route === "string" && route.length <= 512) handler(route);
-    };
-    ipcRenderer.on("meetspace:route", listener);
+    });
     void ipcRenderer.invoke("meetspace:route-ready").catch(() => {});
-    return () => ipcRenderer.removeListener("meetspace:route", listener);
+    return unsubscribe;
   },
 };
 contextBridge.exposeInMainWorld("meetspaceDesktop", Object.freeze(bridge));

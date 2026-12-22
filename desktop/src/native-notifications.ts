@@ -11,7 +11,11 @@ export interface NativeNotificationPreferences {
 }
 export interface NativeNotificationHandle {
   on(
-    event: "click" | "close" | "failed",
+    event: "click" | "close" | "failed" | "show",
+    listener: (...args: unknown[]) => void,
+  ): unknown;
+  removeListener(
+    event: "click" | "close" | "failed" | "show",
     listener: (...args: unknown[]) => void,
   ): unknown;
   show(): void;
@@ -45,6 +49,7 @@ interface Notice {
 interface VisibleNotice {
   notice: Notice;
   handle: NativeNotificationHandle;
+  detach(): void;
   generation: number;
 }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -210,6 +215,11 @@ export class NativeNotifications {
   private readThrough = new Map<string, number>();
   private unread = 0;
   private lastSoundAt = -Infinity;
+  // Keep only the outcome. OS diagnostics may contain local paths or content.
+  private lastDeliveryFailed = false;
+  get deliveryFailed(): boolean {
+    return this.lastDeliveryFailed;
+  }
   private now: () => number;
   constructor(private readonly options: NativeNotificationOptions) {
     this.now = options.clock ?? Date.now;
@@ -253,9 +263,7 @@ export class NativeNotifications {
     )
       throw new Error("invalid_request");
     this.context = { ...context };
-    if (this.options.isFocused())
-      for (const [id, entry] of this.visible)
-        if (this.targetFocused(entry.notice.target)) this.close(id);
+    this.refreshFocus();
   }
   setPreferences(preferences: NativeNotificationPreferences): void {
     if (this.disposed || !this.identity) return;
@@ -341,13 +349,21 @@ export class NativeNotifications {
         body: notice.body,
         silent: !!this.options.onSound || !soundEnabled,
       });
-      const entry = { notice, handle, generation };
-      this.visible.set(notice.id, entry);
       const forget = () => {
-        if (this.visible.get(notice.id) === entry)
-          this.visible.delete(notice.id);
+        if (this.visible.get(notice.id) !== entry) return;
+        this.visible.delete(notice.id);
+        entry.detach();
       };
-      handle.on("click", () => {
+      const shown = () => {
+        if (this.visible.get(notice.id) === entry)
+          this.lastDeliveryFailed = false;
+      };
+      const failed = () => {
+        if (this.visible.get(notice.id) !== entry) return;
+        this.lastDeliveryFailed = true;
+        forget();
+      };
+      const click = () => {
         if (
           this.disposed ||
           this.generation !== generation ||
@@ -357,19 +373,32 @@ export class NativeNotifications {
           return;
         this.close(notice.id);
         this.options.navigate(notice.route);
-      });
+      };
+      const entry = {
+        notice, handle, generation,
+        detach() {
+          handle.removeListener("click", click);
+          handle.removeListener("close", forget);
+          handle.removeListener("failed", failed);
+          handle.removeListener("show", shown);
+        },
+      };
+      this.visible.set(notice.id, entry);
+      handle.on("click", click);
       handle.on("close", forget);
-      handle.on("failed", forget);
+      handle.on("failed", failed);
+      handle.on("show", shown);
       handle.show();
-      if (soundEnabled) {
-        this.lastSoundAt = now;
-        this.options.onSound?.({ ...this.identity }, notice.id);
-      }
+      if (!soundEnabled) return;
     } catch {
-      this.close(
-        notice.id,
-      ); /* Unsupported/denied OS delivery never breaks the notification feed. */
+      this.lastDeliveryFailed = true;
+      this.close(notice.id);
+      return;
     }
+    this.lastSoundAt = now;
+    try {
+      this.options.onSound?.({ ...this.identity }, notice.id);
+    } catch { /* A sound error must not retract a delivered banner. */ }
   }
   /** Current account socket lifecycle only; notification.created must arrive via guarded SSE. */
   observeAccount(event: unknown): void {
@@ -392,10 +421,7 @@ export class NativeNotifications {
       record(data.message) &&
       validID(data.message.id)
     ) {
-      this.remember(`message:${data.message.id}`, this.now());
-      for (const [id, entry] of this.visible)
-        if (entry.notice.messageId === data.message.id) this.close(id);
-      return;
+      return this.dismissMessage(data.message.id);
     }
     if (event.type === "conversation.read.updated") {
       // This envelope is published to the reader's account channel; it has no userId.
@@ -405,21 +431,9 @@ export class NativeNotifications {
         Number(data.state.unreadCount) < 0
       )
         return;
-      if (validID(data.state.lastReadMessageId)) {
-        this.remember(`message:${data.state.lastReadMessageId}`, this.now());
-        for (const [id, entry] of this.visible)
-          if (entry.notice.messageId === data.state.lastReadMessageId)
-            this.close(id);
-      }
-      if (data.state.unreadCount !== 0) return;
-      const at =
-        typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
-      if (Number.isFinite(at) && at <= this.now() + 30_000) {
-        this.readThrough.set(target, at);
-        this.trim(this.readThrough, MAX_TARGETS);
-      }
-      for (const [id, entry] of this.visible)
-        if (entry.notice.target === target) this.close(id);
+      if (validID(data.state.lastReadMessageId))
+        this.dismissMessage(data.state.lastReadMessageId);
+      if (data.state.unreadCount === 0) this.markRead(target, event.timestamp);
       return;
     }
     if (
@@ -427,12 +441,7 @@ export class NativeNotifications {
       event.type.startsWith("message.") &&
       typeof data.notificationsEnabled === "boolean"
     ) {
-      this.blocked.set(target, !data.notificationsEnabled);
-      this.trim(this.blocked, MAX_TARGETS);
-      if (!data.notificationsEnabled)
-        for (const [id, entry] of this.visible)
-          if (entry.notice.target === target) this.close(id);
-      return;
+      return this.setBlocked(target, !data.notificationsEnabled);
     }
     if (data.userId !== this.identity.userId) return;
     const mute =
@@ -442,29 +451,35 @@ export class NativeNotifications {
       typeof data.item.notificationsEnabled === "boolean"
         ? !data.item.notificationsEnabled
         : undefined;
-    if (mute !== undefined) {
-      this.blocked.set(target, mute);
-      this.trim(this.blocked, MAX_TARGETS);
-      if (!mute) return;
-    } else if (
+    if (mute !== undefined) return this.setBlocked(target, mute);
+    if (
       event.type === "conversation.member.removed" ||
       event.type === "conversation.hidden"
     ) {
-      this.blocked.set(target, true);
-      this.trim(this.blocked, MAX_TARGETS);
+      this.setBlocked(target, true);
     } else if (event.type === "conversation.history.cleared") {
-      const at =
-        typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
-      if (Number.isFinite(at) && at <= this.now() + 30_000) {
-        this.readThrough.set(target, at);
-        this.trim(this.readThrough, MAX_TARGETS);
-      }
+      this.markRead(target, event.timestamp);
     } else if (event.type === "conversation.member.added") {
       this.blocked.delete(target);
-      return;
-    } else return;
+    }
+  }
+  private dismissMessage(messageId: string): void {
+    this.remember(`message:${messageId}`, this.now());
     for (const [id, entry] of this.visible)
-      if (entry.notice.target === target) this.close(id);
+      if (entry.notice.messageId === messageId) this.close(id);
+  }
+  private setBlocked(target: string, blocked: boolean): void {
+    this.blocked.set(target, blocked);
+    this.trim(this.blocked, MAX_TARGETS);
+    if (blocked) this.closeVisible(target);
+  }
+  private markRead(target: string, timestamp: unknown): void {
+    const at = typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
+    if (Number.isFinite(at) && at <= this.now() + 30_000) {
+      this.readThrough.set(target, at);
+      this.trim(this.readThrough, MAX_TARGETS);
+    }
+    this.closeVisible(target);
   }
   /** Call on window focus so a shown toast does not remain over its open conversation. */
   refreshFocus(): void {
@@ -474,6 +489,7 @@ export class NativeNotifications {
   }
   clear(): void {
     this.generation++;
+    this.lastDeliveryFailed = false;
     this.closeVisible();
     this.seen.clear();
     this.blocked.clear();
@@ -486,8 +502,9 @@ export class NativeNotifications {
     this.options.onUnread?.(0);
   }
   dispose(): void {
-    this.clear();
+    if (this.disposed) return;
     this.disposed = true;
+    this.clear();
   }
   private targetFocused(target: string): boolean {
     if (!this.context || !this.options.isFocused()) return false;
@@ -503,12 +520,14 @@ export class NativeNotifications {
     const entry = this.visible.get(id);
     if (!entry) return;
     this.visible.delete(id);
+    entry.detach();
     try {
       entry.handle.close();
     } catch {}
   }
-  private closeVisible(): void {
-    for (const id of this.visible.keys()) this.close(id);
+  private closeVisible(target?: string): void {
+    for (const [id, entry] of this.visible)
+      if (target === undefined || entry.notice.target === target) this.close(id);
   }
   private remember(key: string, at: number): void {
     this.seen.delete(key);

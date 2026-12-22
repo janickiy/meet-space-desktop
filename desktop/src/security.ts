@@ -65,12 +65,11 @@ export function isAllowedNavigation(
   value: unknown,
   development = false,
 ): boolean {
-  const url = parseUrl(value);
-  return (
-    !!url &&
-    isTrustedRendererUrl(value, development) &&
-    isAllowedRoute(url.pathname)
-  );
+  if (typeof value !== "string" || !isTrustedRendererUrl(value, development)) return false;
+  // Match the supplied path before URL normalization. Queries and fragments
+  // belong to the SPA, but a resource on the app origin is not a document.
+  const origin = development ? DEV_ORIGIN : APP_ORIGIN;
+  return isAllowedRoute(value.slice(origin.length).split(/[?#]/, 1)[0]);
 }
 
 export function isAllowedExternalUrl(value: unknown, selectedOrigin = PUBLIC_ORIGIN): value is string {
@@ -146,7 +145,7 @@ export function isTrustedSender(
     !window.webContents.isDestroyed() &&
     event.sender === window.webContents &&
     event.senderFrame === window.webContents.mainFrame &&
-    isTrustedRendererUrl(event.senderFrame?.url, development)
+    isAllowedNavigation(event.senderFrame?.url, development)
   );
 }
 

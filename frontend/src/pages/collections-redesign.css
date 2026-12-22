@@ -1,7 +1,5 @@
 /* Collection screens share the new archive's quiet cards and indigo accents. */
-.dashboard-all .dashboard-heading h1,
 .folders-heading h1,
-.recordings-heading h1,
 .calendar-page .page-heading h1 {
   margin: 0 0 7px;
   font-size: calc(30px * var(--text-scale));
@@ -9,9 +7,7 @@
   line-height: 1.25;
   letter-spacing: -0.9px;
 }
-.dashboard-all .dashboard-heading p,
 .folders-heading p,
-.recordings-heading p,
 .calendar-page .page-heading p {
   color: var(--muted);
   font-size: var(--text-sm);
@@ -155,12 +151,6 @@
   color: inherit;
   opacity: 0.85;
 }
-.dashboard-all .dashboard-columns {
-  grid-template-columns: minmax(0, 1fr);
-}
-.dashboard-all .conferences-panel {
-  background: transparent;
-}
 .meetings-section-heading {
   display: flex;
   align-items: center;
@@ -173,180 +163,9 @@
   font-size: calc(18px * var(--text-scale));
   font-weight: 650;
 }
-.dashboard-all .list-toolbar {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 18px;
-  margin: 0 0 18px;
-}
-.dashboard-all .tabs {
-  width: 100%;
-  padding: 0;
-  gap: 24px;
-  background: none;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  border-radius: 0;
-}
-.dashboard-all .tab {
-  position: relative;
-  padding: 10px 0 13px;
-  min-height: 44px;
-  border-radius: 0;
-  background: transparent;
-  font-size: var(--text-sm);
-  color: var(--muted);
-}
-.dashboard-all .tab-active {
-  color: var(--primary);
-  background: transparent;
-  box-shadow: none;
-  font-weight: 650;
-}
-.dashboard-all .tab-active::after {
-  display: block;
-  position: absolute;
-  content: "";
-  bottom: -1px;
-  left: 0;
-  right: 0;
-  height: 3px;
-  border-radius: 2px;
-  background: var(--primary);
-}
-.dashboard-all .dashboard-search-row {
-  width: 100%;
-  max-width: none;
-  min-width: 0;
-  gap: 8px;
-}
-.dashboard-all .search-field {
-  background: var(--surface);
-  border: 1px solid var(--border);
-}
-.dashboard-all .dashboard-search-row > select {
-  max-width: 170px;
-  min-width: 0;
-  min-height: 44px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--text);
-  padding: 8px 10px;
-  font-size: var(--text-sm);
-}
-.dashboard-all .dashboard-mobile-filter.button {
-  display: inline-flex;
-  min-width: 44px;
-  min-height: 44px;
-  padding: 10px;
-  font-size: 0;
-  gap: 0;
-  background: var(--surface);
-}
-.dashboard-all .conference-filters {
-  display: none;
-  grid-template-columns: 1fr 1fr;
-  padding: 14px;
-  background: var(--surface);
-}
-.dashboard-all .conference-filters-open {
-  display: grid;
-}
-.dashboard-all .dashboard-list-caption {
-  padding: 0;
-  font-size: var(--text-xs);
-}
-.dashboard-all .dashboard-list-caption > span:last-child {
-  display: none;
-}
-.dashboard-all .conference-list {
-  display: grid;
-  gap: 11px;
-  border: 0;
-  border-radius: 0;
-}
-.dashboard-all .dashboard-meeting-row {
-  grid-template-columns: 76px minmax(0, 1fr) auto;
-  min-height: 104px;
-  gap: 16px;
-  padding: 18px 16px;
-  border: 1px solid var(--border);
-  border-radius: 11px;
-  background: var(--surface);
-  box-shadow: var(--shadow-card);
-}
-.dashboard-all .conference-list > .dashboard-meeting-row:last-child {
-  border-bottom: 1px solid var(--border);
-}
-.dashboard-all .dashboard-meeting-row:hover {
-  border-color: var(--border-strong);
-}
-.dashboard-all .dashboard-meeting-row:focus-within,
 .folders-page .folder-row:focus-within,
 .recordings-page .recordings-row:focus-within {
   border-color: var(--border-strong);
-}
-.dashboard-all .dashboard-meeting-time {
-  font-size: calc(18px * var(--text-scale));
-  padding-right: 12px;
-}
-.dashboard-all .dashboard-meeting-time small {
-  font-size: var(--text-xs);
-  color: var(--muted);
-  font-weight: 400;
-}
-.dashboard-all .conference-row-copy > .status-badge {
-  display: inline-flex;
-  margin: 0 0 7px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 4px;
-  font-size: var(--text-xs);
-  line-height: 1.4;
-}
-.dashboard-all .conference-row-copy h3 {
-  margin: 0 0 7px;
-  font-size: var(--text-base);
-  font-weight: 650;
-  line-height: 1.45;
-}
-.dashboard-all .conference-row-copy p {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-  margin: 0;
-  font-size: var(--text-xs);
-  line-height: 1.6;
-}
-.dashboard-all .dashboard-meeting-action {
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.dashboard-all .dashboard-meeting-action > .button {
-  font-size: var(--text-sm);
-}
-.dashboard-all .meeting-open-link {
-  color: var(--muted);
-  text-decoration: none;
-}
-.dashboard-all .meeting-layout-grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.dashboard-all .meeting-layout-grid .dashboard-meeting-row {
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: start;
-  gap: 14px;
-}
-.dashboard-all .meeting-layout-grid .dashboard-meeting-time {
-  grid-column: 1 / -1;
-  border: 0;
-}
-.dashboard-all .meeting-layout-grid .dashboard-meeting-time small {
-  display: inline;
-  margin-left: 8px;
 }
 /* Folders retain the same real ordering, permissions and item actions in both views. */
 .folders-page .folder-list {
@@ -469,13 +288,6 @@
   line-height: 1.65;
 }
 /* Recording covers use API previews or an explicitly decorative fallback. */
-.recordings-page .recordings-selection {
-  gap: 12px 16px;
-  padding-bottom: 20px;
-}
-.recordings-page .recordings-selection-note {
-  font-size: var(--text-xs);
-}
 .recordings-page .recordings-list {
   gap: 14px;
   background: none;
@@ -505,13 +317,6 @@
 }
 .recordings-thumbnail-play svg {
   margin-left: 2px;
-}
-.recordings-thumbnail-placeholder .recordings-thumbnail-label {
-  position: absolute;
-  left: 10px;
-  top: 10px;
-  opacity: 0.8;
-  font-size: var(--text-xs);
 }
 .recordings-page .recordings-thumbnail-tiles {
   display: grid;
@@ -664,9 +469,7 @@
   }
 }
 @media (max-width: 767px) {
-  .dashboard-all .dashboard-heading h1,
   .folders-heading h1,
-  .recordings-heading h1,
   .calendar-page .page-heading h1 {
     font-size: calc(26px * var(--text-scale));
   }
@@ -679,37 +482,6 @@
   }
   .meetings-date {
     display: none;
-  }
-  .dashboard-all .tabs {
-    gap: 16px;
-  }
-  .dashboard-all .tab {
-    flex: initial;
-  }
-  .dashboard-all .dashboard-search-row {
-    flex-wrap: wrap;
-  }
-  .dashboard-all .search-field {
-    flex-basis: 100%;
-  }
-  .dashboard-all .dashboard-search-row > select {
-    flex: 1;
-    max-width: none;
-    min-height: 44px;
-  }
-  .dashboard-all .dashboard-meeting-row {
-    grid-template-columns: 68px minmax(0, 1fr);
-    gap: 12px;
-  }
-  .dashboard-all .dashboard-meeting-action {
-    grid-column: 2;
-    justify-content: flex-end;
-  }
-  .dashboard-all .meeting-layout-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .dashboard-all .meeting-layout-grid .dashboard-meeting-action {
-    grid-column: auto;
   }
   .folders-page .folder-row {
     padding: 15px;
@@ -728,15 +500,10 @@
   .recordings-page .recordings-layout-grid .recordings-thumbnail {
     aspect-ratio: 2 / 1;
   }
-  .recordings-page .recordings-heading {
-    flex-wrap: wrap;
-    align-items: flex-start;
-  }
   .calendar-page .calendar-toolbar {
     gap: 12px;
   }
 }
-:root[data-large-text="true"] .dashboard-all .dashboard-columns,
 :root[data-large-text="true"] .meetings-quick-actions,
 :root[data-large-text="true"] .folders-page .folder-layout-grid,
 :root[data-large-text="true"] .recordings-page .recordings-layout-grid {
@@ -771,14 +538,12 @@
   margin: 0;
 }
 .folders-heading h1,
-.recordings-heading h1,
 .calendar-page .page-heading h1 {
   font-size: calc(28px * var(--text-scale));
   font-weight: 600;
   letter-spacing: -0.8px;
 }
 .folders-heading p,
-.recordings-heading p,
 .calendar-page .page-heading p {
   font-size: calc(11px * var(--text-scale));
 }
@@ -1017,40 +782,12 @@
 .recordings-page {
   --recordings-control-height: max(38px, calc(22px * var(--text-scale) + 14px));
 }
-.recordings-page .recordings-heading {
-  margin-bottom: 24px;
-  align-items: center;
-}
-.recordings-page .recordings-selection {
-  grid-template-columns:
-    minmax(180px, 1.15fr) minmax(150px, 0.75fr) minmax(180px, 1fr)
-    auto;
-  gap: 12px;
-  border: 0;
-  padding: 0;
-  margin: 0 0 25px;
-  align-items: center;
-}
-.recordings-page .recordings-search-field {
-  order: -1;
-  min-width: 0;
-}
 .recordings-page .recordings-search input,
 .recordings-page select {
   font-size: calc(11px * var(--text-scale));
 }
 .recordings-page select {
   min-height: var(--recordings-control-height);
-}
-.recordings-page .recordings-selection-note {
-  font-size: calc(10px * var(--text-scale));
-}
-.recordings-page .recordings-library-heading h2 {
-  font-size: calc(14px * var(--text-scale));
-  font-weight: 600;
-}
-.recordings-page .recordings-library-context {
-  font-size: calc(10px * var(--text-scale));
 }
 .recordings-page .recordings-row {
   box-shadow: none;
@@ -1100,14 +837,6 @@
 }
 .recordings-page .recordings-layout-list .recordings-row-actions {
   gap: 7px;
-}
-.recordings-page .recordings-layout-list .recordings-row-type {
-  margin-right: 10px;
-}
-.recordings-page .recordings-row-type {
-  margin-right: auto;
-  color: var(--muted);
-  font-size: calc(9px * var(--text-scale));
 }
 .recordings-page .recordings-watch,
 .recordings-page .recordings-menu-trigger {
@@ -1161,9 +890,6 @@
   color: var(--primary);
   border: 1px solid var(--border);
 }
-.recordings-page .recordings-thumbnail-label {
-  display: none;
-}
 .recordings-page .recordings-layout-grid .recordings-thumbnail {
   aspect-ratio: auto;
   height: 155px;
@@ -1180,8 +906,7 @@
 .recordings-page .recordings-layout-grid .recordings-watch {
   margin-right: 0;
 }
-.recordings-page .recordings-retention,
-.recordings-page .recordings-history-link {
+.recordings-page .recordings-retention {
   font-size: calc(10px * var(--text-scale));
 }
 .recordings-page .recordings-library .recordings-empty,
@@ -1212,18 +937,9 @@
   gap: 10px;
   margin: 24px 0 20px;
 }
-.calendar-page .calendar-period-group {
-  margin-right: 0;
-  width: auto;
-}
 .calendar-page .calendar-period {
   font-size: calc(17px * var(--text-scale));
   margin-right: 6px;
-}
-.calendar-page .calendar-toolbar-zone {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: calc(10px * var(--text-scale));
 }
 .calendar-page .calendar-navigation {
   margin: 0;
@@ -1237,21 +953,6 @@
 .calendar-page .calendar-navigation .icon-button {
   width: 30px;
   min-width: 30px;
-}
-.calendar-page .calendar-view-switch {
-  margin-left: 8px;
-  background: var(--surface);
-  border-radius: 7px;
-}
-.calendar-page .calendar-view-switch button {
-  min-height: 28px;
-  padding: 5px 9px;
-  font-size: calc(10px * var(--text-scale));
-  border-bottom: 0;
-  box-shadow: none;
-}
-.calendar-page .calendar-view-switch button[aria-pressed="true"] {
-  background: var(--primary-soft);
 }
 .calendar-page .calendar-weekday {
   background: var(--canvas);
@@ -1316,9 +1017,6 @@
 .calendar-page .calendar-event span {
   font-size: calc(10px * var(--text-scale));
 }
-.calendar-page .calendar-footer-note {
-  font-size: calc(10px * var(--text-scale));
-}
 @media (min-width: 1600px) {
   .recordings-page .recordings-layout-grid .recordings-thumbnail {
     height: 190px;
@@ -1329,15 +1027,6 @@
     grid-template-columns: 132px minmax(0, 1fr) auto;
     gap: 18px;
     padding-right: 14px;
-  }
-  .recordings-page .recordings-selection {
-    grid-template-columns: minmax(180px, 1fr) minmax(160px, 1fr);
-  }
-  .recordings-page .recordings-selection .collection-view-toggle {
-    justify-self: end;
-  }
-  .recordings-page .recordings-layout-list .recordings-row-type {
-    display: none;
   }
   .folders-page .folder-toolbar .folder-candidate-filters {
     flex-basis: 100%;
@@ -1397,19 +1086,6 @@
   }
   .folders-page .folder-toolbar .folder-detail-search {
     max-width: none;
-  }
-  .recordings-page .recordings-selection {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  }
-  .recordings-page .recordings-selection .recordings-search-field {
-    grid-column: 1 / -1;
-  }
-  .recordings-page .recordings-selection .collection-view-toggle {
-    grid-column: 1 / -1;
-  }
-  .calendar-page .calendar-toolbar-zone {
-    flex-basis: 100%;
-    margin: 0;
   }
 }
 @media (max-width: 700px) {

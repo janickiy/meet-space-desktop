@@ -63,6 +63,48 @@ async function verifyLinuxWindow(window, js, preferences) {
     app.quit();
   }
 }
+async function verifyMacWindow(window, js, preferences) {
+  assert.equal(preferences.startupSupported, false, 'unpacked application has no login item');
+  const menu = app.dock.getMenu();
+  const open = menu.getMenuItemById('meetspace-native-open');
+  assert.ok(open);
+  if (config.phase === 'first') {
+    await js('window.meetspaceDesktop.setNativePreferences({nativeNotifications:false})');
+    await assert.rejects(js('window.meetspaceDesktop.setNativePreferences({startAtLogin:true})'));
+    const work = screen.getPrimaryDisplay().workArea;
+    window.setBounds({ x: work.x+40, y: work.y+40, width: Math.min(1000, work.width), height: Math.min(700, work.height) });
+    window.show();
+    window.close();
+    await until(() => !window.isVisible());
+    assert.equal(window.isDestroyed(), false);
+    open.click();
+    await until(() => window.isVisible());
+    const close = Menu.getApplicationMenu().getMenuItemById('meetspace-close-window');
+    assert.equal(close.accelerator, 'Command+W');
+    close.click();
+    await until(() => !window.isVisible());
+    await js('window.__routes=[];window.__quitSeen=false;window.meetspaceDesktop.onRoute(route=>{window.__routes.push(route);history.pushState({},"",route)});window.meetspaceDesktop.onTransportEvent(event=>{if(event.kind==="lifecycle"&&event.type==="quit")window.__quitSeen=true});void 0');
+    console.log('NATIVE_SHELL_READY');
+    await until(() => js('window.__routes.length>0'));
+    assert.equal(await js('window.location.pathname'), config.expectedRoute);
+    assert.ok(window.isVisible(), 'second instance restores retained window');
+    let quitSeen = false;
+    app.once('before-quit', () => {
+      setTimeout(() => { void js('window.__quitSeen').then(value => { quitSeen = value; }); }, 50);
+    });
+    app.once('will-quit', () => {
+      assert.equal(quitSeen, true);
+      console.log(JSON.stringify({ result: 'PASS', phase: 'first', checks: ['Dock open', 'close hides', 'Cmd+W hides', 'single-instance route', 'quit signal'] }));
+    });
+    await js('window.meetspaceDesktop.quit()');
+  } else {
+    const saved = JSON.parse(fs.readFileSync(require('node:path').join(config.profile,'desktop-state.json'),'utf8')).window;
+    assert.deepEqual(window.getNormalBounds(), saved.bounds);
+    assert.equal(preferences.nativeNotifications, false);
+    console.log(JSON.stringify({ result: 'PASS', phase: 'restart', checks: ['macOS preferences and normal bounds restored'] }));
+    app.quit();
+  }
+}
 (async()=>{
   const window=await startApp({userDataDir:config.profile,rendererRoot:config.renderer,show:false});
   if(config.phase==='secondary'){assert.equal(window,null);return;}
@@ -72,6 +114,7 @@ async function verifyLinuxWindow(window, js, preferences) {
   const preferences=await js('window.meetspaceDesktop.getNativePreferences()');
   assert.equal(preferences.startupSupported,process.platform==='win32'&&app.isPackaged);
   if(process.platform==='linux') { await verifyLinuxWindow(window,js,preferences); return; }
+  if(process.platform==='darwin') { await verifyMacWindow(window,js,preferences); return; }
   assert.equal(preferences.trayAvailable,true,'actual Electron Tray created');
   if(config.phase==='first'){
     assert.equal(preferences.closeToTray,false);

@@ -36,6 +36,7 @@ import {
 import type { DevicePreferences } from "../prejoinDevices";
 import {
   captureWithDeviceFallback,
+  createInputMeter,
   inputTrackConstraints,
 } from "../mediaDevices";
 import {
@@ -57,6 +58,8 @@ interface JoinIdentity {
   owner: string;
   generation: number;
   guestEntry: boolean;
+  captureGeneration: number;
+  ended: Record<InputKind, number>;
 }
 
 /** Локальный захват служит только предпросмотру. Клиент SFU создаётся после допуска. */
@@ -113,6 +116,11 @@ export function PreJoinPage({
   const preferencesOwnerRef = useRef(preferencesOwner);
   preferencesOwnerRef.current = preferencesOwner;
   const identityGeneration = useRef(0);
+  const captureGeneration = useRef(0);
+  // Only a device ending revokes that input. A guest identity transition
+  // intentionally stops both previews without cancelling the user's selection.
+  const ended = useRef({ audio: 0, video: 0 });
+  const deviceRevision = useRef(0);
 
   // Обновление от старого пользователя не может изменить настройки новой сессии.
   const setPreferences = useCallback(
@@ -143,6 +151,7 @@ export function PreJoinPage({
   const generation = useRef({ audio: 0, video: 0 });
   const mounted = useRef(false);
   const autoPreviewRequested = useRef("");
+  const autoPreviewReleased = useRef(false);
 
   const supported =
     typeof navigator !== "undefined" && !!navigator.mediaDevices?.getUserMedia;
@@ -156,9 +165,11 @@ export function PreJoinPage({
     const expectedIdentity = identityGeneration.current;
     if (!owner) return;
     if (!navigator.mediaDevices?.enumerateDevices) return;
+    const revision = ++deviceRevision.current;
     try {
       const list = await navigator.mediaDevices.enumerateDevices();
       if (
+        revision !== deviceRevision.current ||
         !mounted.current ||
         preferencesOwnerRef.current !== owner ||
         identityGeneration.current !== expectedIdentity
@@ -243,6 +254,8 @@ export function PreJoinPage({
     mounted.current = true;
     navigator.mediaDevices?.addEventListener?.("devicechange", refreshDevices);
     const release = () => {
+      // Do not let a pending join restore capture after suspend or navigation.
+      captureGeneration.current += 1;
       // Stop pending permission results too, including during document navigation.
       for (const kind of ["audio", "video"] as const) {
         generation.current[kind] += 1;
@@ -254,6 +267,7 @@ export function PreJoinPage({
         }
       }
       if (mounted.current) {
+        autoPreviewReleased.current = true;
         setVideoStream(null);
         setAudioTrack(null);
         setCameraOn(false);
@@ -301,24 +315,10 @@ export function PreJoinPage({
   }, [videoStream]);
 
   useEffect(() => {
-    if (!audioTrack || typeof AudioContext === "undefined") return;
-    let context: AudioContext;
-    try {
-      context = new AudioContext();
-    } catch {
-      return;
-    }
-    let source: MediaStreamAudioSourceNode;
-    let analyser: AnalyserNode;
-    try {
-      source = context.createMediaStreamSource(new MediaStream([audioTrack]));
-      analyser = context.createAnalyser();
-    } catch {
-      void context.close().catch(() => {});
-      return;
-    }
-    analyser.fftSize = 512;
-    source.connect(analyser);
+    if (!audioTrack) return;
+    const meter = createInputMeter(new MediaStream([audioTrack]), 512);
+    if (!meter) return;
+    const { analyser } = meter;
     const samples = new Uint8Array(analyser.fftSize);
     let frame = 0;
     let lastUpdate = 0;
@@ -332,13 +332,10 @@ export function PreJoinPage({
       }
       frame = requestAnimationFrame(sample);
     };
-    void context.resume().catch(() => {});
     frame = requestAnimationFrame(sample);
     return () => {
       cancelAnimationFrame(frame);
-      source.disconnect();
-      analyser.disconnect();
-      void context.close().catch(() => {});
+      meter.dispose();
     };
   }, [audioTrack]);
 
@@ -435,6 +432,7 @@ export function PreJoinPage({
         )
           return;
         tracks.current[kind] = null;
+        ended.current[kind] += 1;
         generation.current[kind] += 1;
         if (kind === "video") {
           setVideoStream(null);
@@ -502,7 +500,13 @@ export function PreJoinPage({
     )
       return;
     // Отложенный запуск исключает повторные запросы в React StrictMode.
+    const expectedCapture = captureGeneration.current;
     const timer = window.setTimeout(() => {
+      if (
+        autoPreviewReleased.current ||
+        captureGeneration.current !== expectedCapture
+      )
+        return;
       const entry = `${preferencesOwner}:${id}`;
       if (autoPreviewRequested.current === entry) return;
       autoPreviewRequested.current = entry;
@@ -555,6 +559,8 @@ export function PreJoinPage({
         owner: preferencesOwner,
         generation: identityGeneration.current,
         guestEntry: guestMode,
+        captureGeneration: captureGeneration.current,
+        ended: { ...ended.current },
       };
       // Гостевая авторизация меняет личность до onSuccess. Снимок сохраняет
       // ручной выбор устройств и их фактическое состояние перед подключением.
@@ -598,15 +604,32 @@ export function PreJoinPage({
       };
     },
     onSuccess: ({ membership, userId, entryPreferences, identity }) => {
-      if (!joinIdentityIsCurrent(identity, userId)) return;
-      saveDevicePreferences(userId, entryPreferences);
-      setOwnedPreferences({ owner: userId, value: entryPreferences });
+      if (!mounted.current || !joinIdentityIsCurrent(identity, userId)) return;
+      const captureAllowed =
+        captureGeneration.current === identity.captureGeneration;
+      if (captureAllowed) {
+        entryPreferences = {
+          ...entryPreferences,
+          cameraEnabled:
+            entryPreferences.cameraEnabled &&
+            identity.ended.video === ended.current.video,
+          microphoneEnabled:
+            entryPreferences.microphoneEnabled &&
+            identity.ended.audio === ended.current.audio,
+        };
+        saveDevicePreferences(userId, entryPreferences);
+        setOwnedPreferences({ owner: userId, value: entryPreferences });
+      }
       client.setQueryData(["membership", userId, id], membership);
       void client.invalidateQueries({ queryKey: ["membership"] });
       void client.invalidateQueries({ queryKey: ["participants"] });
       void client.invalidateQueries({ queryKey: ["conferences"] });
-      if (invitation && conference.data?.item.status !== "scheduled")
-        queueMediaEntry(id);
+      if (
+        captureAllowed &&
+        invitation &&
+        conference.data?.item.status !== "scheduled"
+      )
+        queueMediaEntry(id, userId, entryPreferences);
       stopInput("audio");
       stopInput("video");
       navigate(`/conferences/${id}`, { replace: true });

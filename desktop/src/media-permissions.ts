@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DesktopCapturerSource, DisplayMediaRequestHandlerHandlerRequest, Streams, WebContents, WebFrameMain } from "electron";
 import type { DesktopDisplayCaptureEvent } from "./shared/contracts";
-import { isTrustedRendererUrl } from "./security";
+import { APP_ORIGIN, DEV_ORIGIN, isAllowedNavigation, isTrustedRendererUrl } from "./security";
 import type { DisplayCaptureMode } from "./platform/display-capture";
 import type { MacOSMediaAccess, MacOSMediaKind } from "./platform/macos-media-access";
 import type { MacOSScreenAccess } from "./platform/macos-screen-access";
@@ -39,9 +39,12 @@ export class MediaPermissions {
 
   private trusted(contents: WebContents | null, url: unknown, mainFrame: boolean): boolean {
     const owner = this.options.owner();
+    const { development } = this.options;
+    // Electron supplies only the security origin for display requests.
+    // Always check the full URL of the actual owning frame as well.
     return Boolean(owner && contents === owner.contents && !contents.isDestroyed() &&
-      mainFrame && typeof url === "string" && isTrustedRendererUrl(url, this.options.development) &&
-      isTrustedRendererUrl(owner.frame.url, this.options.development));
+      mainFrame && (url === (development ? DEV_ORIGIN : APP_ORIGIN) || isAllowedNavigation(url, development)) &&
+      isAllowedNavigation(owner.frame.url, development));
   }
   check(contents: WebContents | null, permission: string, origin: string, details: {
     isMainFrame: boolean; requestingUrl?: string; securityOrigin?: string; embeddingOrigin?: string; mediaType?: string;
@@ -111,7 +114,7 @@ export class MediaPermissions {
     const owner = this.options.owner();
     return this.pending === pending && owner?.contents === pending.owner.contents &&
       owner.frame === pending.owner.frame && !owner.contents.isDestroyed() &&
-      isTrustedRendererUrl(owner.frame.url, this.options.development);
+      isAllowedNavigation(owner.frame.url, this.options.development);
   }
   private async getSources(thumbnails: boolean): Promise<DesktopCapturerSource[]> {
     if (this.enumerating) throw new Error("capture_enumeration_pending");

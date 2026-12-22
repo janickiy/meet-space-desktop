@@ -214,7 +214,14 @@ const { ConferenceMediaClient } = await compile("src/media.ts");
 const { captureWithDeviceFallback, inputTrackConstraints, routeAudioOutput } =
   await compile("src/mediaDevices.ts");
 const { createRemotePlayback } = await compile("src/remotePlayback.ts");
-async function joined({ capture = true, options, sendError, platform } = {}) {
+async function joined({
+  capture = true,
+  options,
+  sendError,
+  platform,
+  ice = {},
+  policyLoader,
+} = {}) {
   const commands = [];
   const client = new ConferenceMediaClient(
     (type, data) => {
@@ -225,6 +232,7 @@ async function joined({ capture = true, options, sendError, platform } = {}) {
     },
     () => {},
     platform,
+    policyLoader,
   );
   await client.start(capture, options);
   const join = commands.find((command) => command.type === "media.join");
@@ -246,12 +254,176 @@ async function joined({ capture = true, options, sendError, platform } = {}) {
         },
       ],
       iceTransportPolicy: "relay",
+      ...ice,
     },
   });
   await client.queue;
   assert.equal(client.snapshot().mediaPeerId, peerID);
   return { client, pc: Peer.all.at(-1), commands, peerID };
 }
+
+async function answerOffer({ client, pc, peerID, commands }) {
+  const offer = commands.findLast(({ type }) => type === "media.offer");
+  assert.ok(offer);
+  pc.connectionState = "connected";
+  pc.onconnectionstatechange();
+  client.handle({
+    type: "media.answer",
+    data: {
+      mediaPeerId: peerID,
+      negotiationId: offer.data.negotiationId,
+      sdp: "v=0\r\n",
+    },
+  });
+  await client.queue;
+  const ready = commands.findLast(({ type }) => type === "media.ready");
+  assert.ok(ready);
+  client.handle({ type: "ack", replyTo: ready.id, data: { type: ready.type } });
+  await client.queue;
+}
+
+await test("unrelated room errors do not stop an established call or roll back its SDP", async () => {
+  install();
+  const session = await joined();
+  const { client, pc, commands } = session;
+  try {
+    await answerOffer(session);
+    for (const code of [
+      "bad_request",
+      "media_policy_blocked",
+      "screen_sharing_conflict",
+    ]) {
+      client.handle({ type: "error", data: { code } });
+      await client.queue;
+      assert.equal(client.snapshot().active, true, code);
+      assert.equal(client.snapshot().cameraEnabled, true);
+      assert.equal(pc.signalingState, "stable");
+      assert.equal(commands.filter((m) => m.type === "media.offer").length, 1);
+    }
+    client.configure({ hideParticipantVideo: true });
+    await client.queue;
+    client.handle({
+      type: "error",
+      replyTo: commands.at(-1).id,
+      data: { code: "bad_request" },
+    });
+    await client.queue;
+    assert.equal(client.snapshot().active, false);
+  } finally {
+    client.stop();
+  }
+});
+
+await test("late answers need an active matching negotiation before applying remote SDP", async () => {
+  install();
+  const session = await joined({ capture: false });
+  const { client, pc, peerID, commands } = session;
+  try {
+    await answerOffer(session);
+    let writes = 0;
+    pc.setRemoteDescription = async () => {
+      writes++;
+    };
+    client.handle({
+      type: "media.answer",
+      data: { mediaPeerId: peerID, sdp: "v=0\r\n" },
+    });
+    await client.queue;
+    assert.equal(writes, 0);
+    assert.equal(client.snapshot().active, true);
+    assert.equal(commands.filter((m) => m.type === "media.ready").length, 1);
+  } finally {
+    client.stop();
+  }
+});
+
+await test("a failed local renegotiation cannot strand a live device behind an unanswered offer", async () => {
+  for (const failure of ["createOffer", "setLocalDescription", "media.offer"]) {
+    install();
+    let armed = false;
+    const session = await joined({
+      sendError: (type) => armed && type === failure,
+    });
+    const { client, pc } = session;
+    const hardware = client.snapshot().localStream.getTracks();
+    try {
+      await answerOffer(session);
+      armed = true;
+      if (failure !== "media.offer")
+        pc[failure] = async () => {
+          throw new Error("negotiation failed");
+        };
+      await client.changeSource("camera", false);
+      assert.equal(client.snapshot().active, false, failure);
+      assert.equal(pc.closed, true);
+      assert.ok(hardware.every((track) => track.readyState === "ended"));
+      assert.ok(client.snapshot().error);
+    } finally {
+      client.stop();
+    }
+  }
+});
+
+await test("ICE drain stops on the first signalling failure and cannot rearm a closed peer", async () => {
+  install();
+  globalThis.RTCPeerConnection = class extends Peer {
+    async setLocalDescription(description) {
+      this.onicecandidate({
+        candidate: { toJSON: () => ({ candidate: "candidate:fixture" }) },
+      });
+      this.onicecandidate({ candidate: null });
+      return super.setLocalDescription(description);
+    }
+  };
+  let attempts = 0;
+  const { client, pc } = await joined({
+    capture: false,
+    sendError: (type) => type === "media.ice" && ++attempts > 0,
+  });
+  try {
+    assert.equal(attempts, 1);
+    assert.equal(pc.closed, true);
+    assert.equal(client.snapshot().active, false);
+  } finally {
+    clearTimeout(client.timer);
+    client.stop();
+  }
+});
+
+await test("leaving during createOffer does not write SDP on a closed peer or affect a new call", async () => {
+  install();
+  const session = await joined({ capture: false });
+  const { client, pc, peerID } = session;
+  await answerOffer(session);
+  const started = deferred();
+  const result = deferred();
+  let writes = 0;
+  pc.createOffer = () => {
+    started.resolve();
+    return result.promise;
+  };
+  pc.setLocalDescription = async () => {
+    writes++;
+  };
+  client.handle({
+    type: "media.renegotiate",
+    data: { mediaPeerId: peerID, revision: 1 },
+  });
+  await started.promise;
+  client.stop();
+  const next = await joined({ capture: false });
+  try {
+    result.resolve({ type: "offer", sdp: "v=0\r\n" });
+    await client.queue;
+    next.client.handle({ type: "media.left", data: { mediaPeerId: peerID } });
+    await next.client.queue;
+    assert.equal(writes, 0);
+    assert.equal(next.client.snapshot().active, true);
+    assert.equal(client.snapshot().active, false);
+  } finally {
+    next.client.stop();
+  }
+});
 
 await test("closing while permission is pending stops late capture without creating a peer", async () => {
   const pending = deferred();
@@ -293,6 +465,454 @@ await test("moderator revocation stops hardware while media.join is pending", as
     );
     client.setPolicy({ version: 1 });
     assert.equal(client.snapshot().cameraEnabled, false);
+  } finally {
+    client.stop();
+  }
+});
+
+await test("revoked initial permission cannot resume when the moderator later unblocks an input", async () => {
+  for (const [source, kind] of [
+    ["microphone", "audio"],
+    ["camera", "video"],
+  ]) {
+    const pending = deferred();
+    install(() => pending.promise);
+    const client = new ConferenceMediaClient(
+      () => "join",
+      () => {},
+    );
+    const tracks = [new Track("audio"), new Track("video")];
+    try {
+      const joining = client.start();
+      client.setPolicy({ version: 1, [source + "Blocked"]: true });
+      client.setPolicy({ version: 2 });
+      pending.resolve(new Stream(tracks));
+      await joining;
+      const revoked = tracks.find((t) => t.kind === kind);
+      const allowed = tracks.find((t) => t.kind !== kind);
+      assert.equal(revoked.readyState, "ended", source);
+      assert.deepEqual(client.snapshot().localStream.getTracks(), [allowed]);
+    } finally {
+      client.stop();
+    }
+  }
+});
+
+await test("revoked input consent cannot open a fallback but the client still joins as receiver", async () => {
+  const pending = deferred();
+  let requests = 0;
+  install(async () => {
+    requests++;
+    return requests === 1 ? pending.promise : new Stream([new Track("video")]);
+  });
+  const commands = [];
+  const client = new ConferenceMediaClient(
+    (type) => {
+      commands.push(type);
+      return "join";
+    },
+    () => {},
+  );
+  try {
+    const joining = client.start(true, {
+      microphoneEnabled: false,
+      videoInputId: "usb-camera",
+    });
+    client.setPolicy({ version: 1, cameraBlocked: true });
+    pending.reject(new DOMException("unplugged", "NotFoundError"));
+    await joining;
+    assert.equal(requests, 1);
+    assert.deepEqual(commands, ["media.join"]);
+    assert.equal(client.snapshot().localStream, null);
+  } finally {
+    client.stop();
+  }
+});
+
+await test("unblocking after a pending device change requires fresh consent for that input", async () => {
+  for (const [source, kind, slot] of [
+    ["microphone", "audio", 0],
+    ["camera", "video", 1],
+  ]) {
+    install();
+    const { client, pc } = await joined({ capture: false });
+    const pending = deferred();
+    const late = new Track(kind);
+    navigator.mediaDevices.getUserMedia = () => pending.promise;
+    try {
+      const replacing = client.changeSource(source, true);
+      client.setPolicy({ version: 1, [source + "Blocked"]: true });
+      client.setPolicy({ version: 2 });
+      pending.resolve(new Stream([late]));
+      await replacing;
+      assert.equal(late.readyState, "ended", source);
+      assert.equal(pc.transceivers[slot].sender.track, null);
+      navigator.mediaDevices.getUserMedia = async () =>
+        new Stream([new Track(kind)]);
+      await client.changeSource(source, true);
+      assert.equal(pc.transceivers[slot].sender.track.readyState, "live");
+    } finally {
+      client.stop();
+    }
+  }
+});
+
+await test("a camera rejecting the worker profile cannot prevent microphone and remote media setup", async () => {
+  const video = new Track("video");
+  const audio = new Track("audio");
+  video.applyConstraints = async () => {
+    throw new DOMException("profile unavailable", "OverconstrainedError");
+  };
+  install(async () => new Stream([audio, video]));
+  const session = await joined();
+  const { client, pc, commands } = session;
+  try {
+    assert.equal(client.snapshot().active, true);
+    assert.equal(video.readyState, "ended");
+    assert.equal(audio.readyState, "live");
+    assert.deepEqual(client.snapshot().localStream.getTracks(), [audio]);
+    assert.equal(pc.transceivers[1].direction, "recvonly");
+    assert.deepEqual(
+      commands.at(-1).data.publications.map((p) => p.source),
+      ["microphone"],
+    );
+    await answerOffer(session);
+    assert.equal(client.snapshot().connectionState, "connected");
+  } finally {
+    client.stop();
+  }
+});
+
+await test("a failed microphone processor can never publish raw audio or disconnect camera and receivers", async () => {
+  const audio = new Track("audio");
+  const video = new Track("video");
+  install(async () => new Stream([audio, video]));
+  globalThis.AudioContext = class extends AudioContextFixture {
+    async resume() {
+      throw new DOMException("unavailable", "NotReadableError");
+    }
+  };
+  const session = await joined();
+  const { client, pc, commands } = session;
+  try {
+    assert.equal(client.snapshot().active, true);
+    assert.equal(audio.readyState, "ended");
+    assert.equal(video.readyState, "live");
+    assert.equal(AudioContextFixture.all.at(-1).state, "closed");
+    assert.deepEqual(client.snapshot().localStream.getTracks(), [video]);
+    assert.equal(pc.transceivers[0].direction, "recvonly");
+    assert.equal(pc.transceivers[0].sender.track, null);
+    assert.deepEqual(
+      commands.at(-1).data.publications.map((p) => p.source),
+      ["camera"],
+    );
+    await answerOffer(session);
+    assert.equal(client.snapshot().connectionState, "connected");
+  } finally {
+    client.stop();
+  }
+});
+
+await test("a policy immediately following media.joined takes effect before the first publication", async () => {
+  install();
+  const commands = [];
+  const client = new ConferenceMediaClient(
+    (type, data) => {
+      commands.push({ type, data });
+      return "join";
+    },
+    () => {},
+  );
+  try {
+    await client.start();
+    const mediaPeerId = randomUUID();
+    const camera = client.snapshot().localStream.getVideoTracks()[0];
+    client.handle({
+      type: "media.joined",
+      replyTo: "join",
+      data: {
+        mediaPeerId,
+        workerId: "fixture",
+        maxPeers: 2,
+        tracks: [],
+        iceServers: [],
+        policy: { version: 1 },
+      },
+    });
+    client.handle({
+      type: "media.policy",
+      data: { mediaPeerId, policy: { version: 2, cameraBlocked: true } },
+    });
+    await client.queue;
+    assert.equal(camera.readyState, "ended");
+    assert.deepEqual(
+      commands.at(-1).data.publications.map((p) => p.source),
+      ["microphone"],
+    );
+  } finally {
+    client.stop();
+  }
+});
+
+await test("terminal worker events immediately release hardware during a stalled sender operation", async () => {
+  for (const [type, state] of [
+    ["media.state", "failed"],
+    ["media.state", "closed"],
+    ["media.left", undefined],
+  ]) {
+    install();
+    const { client, pc, peerID } = await joined();
+    const hardware = client.snapshot().localStream.getTracks();
+    const replacement = new Track("video");
+    navigator.mediaDevices.getUserMedia = async () => new Stream([replacement]);
+    const pending = deferred();
+    const started = deferred();
+    pc.transceivers[1].sender.replaceTrack = () => {
+      started.resolve();
+      return pending.promise;
+    };
+    const changing = client.changeSource("camera", true, "usb");
+    try {
+      await started.promise;
+      client.handle({ type, data: { mediaPeerId: randomUUID(), state } });
+      assert.equal(client.snapshot().active, true);
+      client.handle({ type, data: { mediaPeerId: peerID, state } });
+      assert.equal(client.snapshot().active, false);
+      assert.equal(pc.closed, true);
+      assert.ok(
+        [...hardware, replacement].every((t) => t.readyState === "ended"),
+      );
+    } finally {
+      pending.resolve();
+      await changing;
+      await client.queue;
+      client.stop();
+    }
+  }
+});
+
+await test("a rejected publication releases revoked capture before a delayed SDP rollback", async () => {
+  for (const code of ["media_policy_blocked", "screen_sharing_conflict"]) {
+    install();
+    const session = await joined();
+    const { client, pc, commands } = session;
+    await answerOffer(session);
+    await client.startScreen();
+    const tracks = client.snapshot().localScreen.getTracks();
+    const inputs = client.snapshot().localStream.getTracks();
+    const started = deferred();
+    const pending = deferred();
+    const original = pc.setLocalDescription.bind(pc);
+    pc.setLocalDescription = async (description) => {
+      if (description.type === "rollback") {
+        started.resolve();
+        await pending.promise;
+      }
+      return original(description);
+    };
+    try {
+      client.handle({
+        type: "error",
+        replyTo: commands.at(-1).id,
+        data: { code },
+      });
+      await started.promise;
+      assert.ok(tracks.every((track) => track.readyState === "ended"));
+      const inputState = code === "media_policy_blocked" ? "ended" : "live";
+      assert.ok(inputs.every((track) => track.readyState === inputState));
+    } finally {
+      pending.resolve();
+      await client.queue;
+      client.stop();
+    }
+  }
+});
+
+await test("reused remote receivers follow the new Pion stream id before the old publication disappears", async () => {
+  install();
+  const { client, pc, peerID } = await joined({ capture: false });
+  function publication() {
+    const id = randomUUID();
+    return {
+      id: randomUUID(),
+      participantId: randomUUID(),
+      mediaPeerId: id,
+      streamId: id,
+      kind: "video",
+      source: "camera",
+    };
+  }
+  const first = publication();
+  const second = publication();
+  const track = pc.transceivers[1].receiver.track;
+  track.id = first.id;
+  const catalog = async (revision, tracks) => {
+    client.handle({
+      type: "media.tracks",
+      data: { mediaPeerId: peerID, revision, tracks },
+    });
+    await client.queue;
+  };
+  try {
+    await catalog(1, [first]);
+    pc.ontrack({ track, streams: [{ id: first.streamId }] });
+    assert.equal(
+      client.snapshot().remoteStreams[0].participantId,
+      first.participantId,
+    );
+    await catalog(2, [first, second]);
+    pc.ontrack({ track, streams: [{ id: second.streamId }] });
+    await catalog(1, [first]);
+    assert.deepEqual(
+      client.snapshot().remoteStreams.map((item) => item.participantId),
+      [second.participantId],
+    );
+    await catalog(3, [second]);
+    assert.deepEqual(client.snapshot().remoteStreams[0].stream.getTracks(), [
+      track,
+    ]);
+    await catalog(4, []);
+    assert.deepEqual(client.snapshot().remoteStreams, []);
+    assert.equal(track.onended, null);
+    assert.equal(track.readyState, "live");
+  } finally {
+    client.stop();
+  }
+});
+
+await test("superseding and withdrawing a remote track detaches its ended listener without killing a receiver", async () => {
+  install();
+  const { client, pc, peerID } = await joined({ capture: false });
+  const first = pc.transceivers[1].receiver.track;
+  const second = pc.transceivers[5].receiver.track;
+  const remote = randomUUID();
+  const entry = {
+    id: randomUUID(),
+    mediaPeerId: remote,
+    participantId: randomUUID(),
+    streamId: remote,
+    kind: "video",
+    source: "camera",
+  };
+  try {
+    client.handle({
+      type: "media.tracks",
+      data: { mediaPeerId: peerID, revision: 1, tracks: [entry] },
+    });
+    await client.queue;
+    pc.ontrack({ track: first, streams: [{ id: remote }] });
+    pc.ontrack({ track: second, streams: [{ id: remote }] });
+    assert.equal(first.onended, null);
+    assert.equal(first.readyState, "live");
+    assert.deepEqual(client.snapshot().remoteStreams[0].stream.getTracks(), [
+      second,
+    ]);
+    client.handle({
+      type: "media.tracks",
+      data: { mediaPeerId: peerID, revision: 2, tracks: [] },
+    });
+    await client.queue;
+    assert.equal(second.onended, null);
+    assert.equal(second.readyState, "live");
+    assert.equal(client.snapshot().remoteStreams.length, 0);
+  } finally {
+    client.stop();
+  }
+});
+
+await test("a stalled renegotiation is bounded even when the previous call was connected", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  install();
+  const session = await joined();
+  const { client, pc } = session;
+  const pending = deferred();
+  const started = deferred();
+  const tracks = client.snapshot().localStream.getTracks();
+  try {
+    await answerOffer(session);
+    pc.createOffer = () => {
+      started.resolve();
+      return pending.promise;
+    };
+    client.configure({ hideParticipantVideo: true });
+    await started.promise;
+    t.mock.timers.tick(15001);
+    assert.equal(client.snapshot().active, false);
+    assert.equal(pc.closed, true);
+    assert.ok(tracks.every((track) => track.readyState === "ended"));
+  } finally {
+    pending.resolve({ type: "offer", sdp: "v=0\r\n" });
+    await client.queue;
+    client.stop();
+  }
+});
+
+await test("an acknowledged media.ready cannot time out behind device changes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  install();
+  const { client, pc, commands, peerID } = await joined();
+  pc.connectionState = "connected";
+  pc.onconnectionstatechange();
+  client.handle({
+    type: "media.answer",
+    data: {
+      mediaPeerId: peerID,
+      negotiationId: commands.at(-1).data.negotiationId,
+      sdp: "v=0\r\n",
+    },
+  });
+  await client.queue;
+  const ready = commands.at(-1);
+  assert.equal(ready.type, "media.ready");
+  const pending = deferred();
+  const started = deferred();
+  pc.transceivers[1].sender.replaceTrack = () => {
+    started.resolve();
+    return pending.promise;
+  };
+  const changing = client.changeSource("camera", false);
+  try {
+    await started.promise;
+    client.handle({
+      type: "ack",
+      replyTo: ready.id,
+      data: { type: ready.type },
+    });
+    t.mock.timers.tick(15001);
+    assert.equal(client.snapshot().active, true);
+  } finally {
+    pending.resolve();
+    await changing;
+    await client.queue;
+    client.stop();
+  }
+});
+
+await test("a transient disconnection recovers once and persistent loss closes hardware on deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  install();
+  const session = await joined();
+  const { client, pc, commands } = session;
+  const before = Peer.all.length;
+  const tracks = client.snapshot().localStream.getTracks();
+  const state = (value) => {
+    pc.connectionState = value;
+    pc.onconnectionstatechange();
+  };
+  try {
+    await answerOffer(session);
+    state("disconnected");
+    t.mock.timers.tick(7999);
+    state("connected");
+    t.mock.timers.tick(8100);
+    assert.equal(client.snapshot().active, true);
+    assert.equal(Peer.all.length, before);
+    state("disconnected");
+    t.mock.timers.tick(8000);
+    assert.equal(client.snapshot().active, false);
+    assert.equal(pc.closed, true);
+    assert.ok(tracks.every((track) => track.readyState === "ended"));
+    assert.equal(commands.filter((m) => m.type === "media.leave").length, 1);
   } finally {
     client.stop();
   }
@@ -1098,13 +1718,16 @@ await test("desktop device preferences and one-time capture intent cannot cross 
     outputVolume: 37,
   };
   preferences.saveDevicePreferences("same-user", changed);
-  preferences.queueMediaEntry("same-conference");
+  preferences.queueMediaEntry("same-conference", "same-user", changed);
   preferences.setDesktopServer({ id: "beta", origin: "https://beta.invalid" });
   assert.equal(
     preferences.readDevicePreferences("same-user").cameraEnabled,
     true,
   );
-  assert.equal(preferences.consumeMediaEntry("same-conference"), false);
+  assert.equal(
+    preferences.consumeMediaEntry("same-conference", "same-user", changed),
+    undefined,
+  );
   assert.equal(
     preferences.readDevicePreferences("same-user").outputVolume,
     100,
@@ -1137,8 +1760,14 @@ await test("desktop device preferences and one-time capture intent cannot cross 
       expected,
     );
   }
-  assert.equal(preferences.consumeMediaEntry("same-conference"), true);
-  assert.equal(preferences.consumeMediaEntry("same-conference"), false);
+  assert.deepEqual(
+    preferences.consumeMediaEntry("same-conference", "same-user", changed),
+    { microphoneEnabled: changed.microphoneEnabled, cameraEnabled: false },
+  );
+  assert.equal(
+    preferences.consumeMediaEntry("same-conference", "same-user", changed),
+    undefined,
+  );
 });
 
 function installLifecycleBridge() {
@@ -2535,9 +3164,405 @@ await test("notification output preference changes invalidate delayed playback o
   }
 });
 
+async function replacement(session, ice = {}) {
+  const { client, commands } = session;
+  const peerID = randomUUID();
+  client.handle({
+    type: "media.joined",
+    replyTo: commands.at(-1).id,
+    data: {
+      mediaPeerId: peerID,
+      workerId: "fixture",
+      maxPeers: 2,
+      tracks: [],
+      iceServers: [
+        {
+          urls: "turn:fixture.invalid:3478",
+          username: "renewed",
+          credential: "fixture-only",
+        },
+      ],
+      iceTransportPolicy: "all",
+      iceExpiresAt: Math.floor(Date.now() / 1000) + 300,
+      ...ice,
+    },
+  });
+  await client.queue;
+  return { ...session, pc: Peer.all.at(-1), peerID };
+}
+
+await test("expired relay failure renews the media peer only, with the original capture and stricter policy", async () => {
+  let calls = 0;
+  install(async () => {
+    calls++;
+    return new Stream([new Track("audio"), new Track("video")]);
+  });
+  const session = await joined({
+    ice: { iceExpiresAt: Math.floor(Date.now() / 1000) + 1 },
+  });
+  const { client, pc, commands, peerID } = session;
+  try {
+    await answerOffer(session);
+    const tracks = client.snapshot().localStream.getTracks();
+    const now = Date.now;
+    try {
+      Date.now = () => now() + 2000;
+      pc.connectionState = "disconnected";
+      pc.onconnectionstatechange();
+      await client.queue;
+    } finally {
+      Date.now = now;
+    }
+    assert.deepEqual(
+      commands.slice(-2).map((x) => x.type),
+      ["media.leave", "media.join"],
+    );
+    assert.equal(commands.at(-2).data.mediaPeerId, peerID);
+    assert.ok(pc.closed);
+    client.handle({ type: "media.left", data: { mediaPeerId: peerID } });
+    const fresh = await replacement(session);
+    await answerOffer(fresh);
+    assert.equal(fresh.pc.options.iceTransportPolicy, "relay");
+    assert.equal(fresh.pc.options.iceServers[0].username, "renewed");
+    assert.deepEqual(client.snapshot().localStream.getTracks(), tracks);
+    assert.ok(tracks.every((t) => t.readyState === "live"));
+    assert.equal(calls, 1);
+    assert.ok(client.snapshot().active);
+    client.stop();
+    assert.ok(tracks.every((t) => t.readyState === "ended"));
+  } finally {
+    client.stop();
+  }
+});
+
+await test("relay preference is explicit, never retriggers capture, and can be cancelled during rejoin", async () => {
+  install();
+  const session = await joined({
+    capture: false,
+    ice: { iceTransportPolicy: "all" },
+  });
+  const { client, commands } = session;
+  try {
+    await answerOffer(session);
+    assert.ok(client.snapshot().canUseRelay);
+    client.switchToRelay();
+    client.switchToRelay();
+    await client.queue;
+    assert.equal(commands.filter((x) => x.type === "media.join").length, 2);
+    assert.equal(commands.at(-1).type, "media.join");
+    client.stop();
+    assert.deepEqual(commands.at(-1).data, {});
+    assert.equal(commands.at(-1).type, "media.leave");
+  } finally {
+    client.stop();
+  }
+});
+await test("manual relay switch keeps one active share and respects revocation mid-join", async () => {
+  for (const revoke of [false, true]) {
+    install();
+    const session = await joined({ ice: { iceTransportPolicy: "all" } });
+    const { client, pc } = session;
+    try {
+      await answerOffer(session);
+      await client.startScreen();
+      await answerOffer(session);
+      const screen = client.snapshot().localScreen;
+      const camera = pc.transceivers[1].sender.track;
+      const gain = pc.transceivers[0].sender.track;
+      assert.ok(screen && client.snapshot().screenSharing);
+      client.switchToRelay();
+      await client.queue;
+      if (revoke)
+        client.setPolicy({
+          version: 4,
+          screenBlocked: true,
+          cameraBlocked: true,
+        });
+      const fresh = await replacement(session, { policy: { version: 3 } });
+      await answerOffer(fresh);
+      assert.equal(fresh.pc.transceivers[0].sender.track, gain);
+      assert.equal(
+        fresh.pc.transceivers[1].sender.track,
+        revoke ? null : camera,
+      );
+      const senders = fresh.pc.transceivers.map((t) => t.sender.track);
+      for (const t of screen.getTracks()) {
+        assert.equal(senders.includes(t), !revoke);
+        assert.equal(t.readyState, revoke ? "ended" : "live");
+      }
+      assert.equal(client.snapshot().screenSharing, !revoke);
+      assert.equal(client.snapshot().localScreen, revoke ? null : screen);
+    } finally {
+      client.stop();
+    }
+  }
+});
+await test("legacy credential rotation uses authenticated policy, waits for failure and rejects missing or stale replacement", async () => {
+  const cases = [
+    { iceServers: [] },
+    { iceExpiresAt: Math.floor(Date.now() / 1000) - 1 },
+    { iceTransportPolicy: "unexpected" },
+  ];
+  for (const failure of cases) {
+    install();
+    let reads = 0;
+    const session = await joined({
+      ice: {
+        iceTransportPolicy: undefined,
+        iceServers: [
+          {
+            urls: ["turn:fixture.invalid:3478"],
+            username: Math.floor(Date.now() / 1000) + 300 + ":" + randomUUID(),
+            credential: "fixture-only",
+          },
+        ],
+      },
+      policyLoader: async () => {
+        reads++;
+        return { iceTransportPolicy: "relay" };
+      },
+    });
+    const { client, pc, commands } = session;
+    const tracks = client.snapshot().localStream.getTracks();
+    const now = Date.now;
+    try {
+      await answerOffer(session);
+      assert.equal(pc.options.iceTransportPolicy, "relay");
+      assert.equal(reads, 1);
+      pc.connectionState = "disconnected";
+      pc.onconnectionstatechange();
+      await client.queue;
+      assert.equal(
+        commands.filter((cmd) => cmd.type === "media.join").length,
+        1,
+      );
+      pc.connectionState = "connected";
+      pc.onconnectionstatechange();
+      Date.now = () => now() + 310000;
+      pc.connectionState = "failed";
+      pc.onconnectionstatechange();
+      pc.onconnectionstatechange();
+      await client.queue;
+      assert.equal(
+        commands.filter((cmd) => cmd.type === "media.join").length,
+        2,
+      );
+      await replacement(session, failure);
+      assert.equal(client.snapshot().active, false);
+      assert.ok(tracks.every((t) => t.readyState === "ended"));
+      assert.equal(
+        commands.filter((cmd) => cmd.type === "media.join").length,
+        2,
+      );
+    } finally {
+      Date.now = now;
+      client.stop();
+    }
+  }
+});
+await test("policy lookup errors cannot silently permit direct ICE", async () => {
+  install();
+  const session = await joined({
+    ice: { iceTransportPolicy: undefined },
+    policyLoader: async () => {
+      throw new Error("offline");
+    },
+  });
+  try {
+    assert.equal(session.pc.options.iceTransportPolicy, "relay");
+    assert.equal(session.client.snapshot().canUseRelay, false);
+  } finally {
+    session.client.stop();
+  }
+});
+
 await test("outgoing microphone contexts are released after every lifecycle scenario", () => {
   assert.ok(AudioContextFixture.all.length > 0);
   assert.ok(
     AudioContextFixture.all.every((context) => context.state === "closed"),
   );
+});
+await test("expired relay recovery cannot recapture or re-publish inputs stopped while waiting for media.joined", async () => {
+  for (const denied of [true, false]) {
+    let captures = 0;
+    install(async () => {
+      captures++;
+      return new Stream([new Track("audio"), new Track("video")]);
+    });
+    const session = await joined({
+      ice: { iceExpiresAt: Math.floor(Date.now() / 1000) + 60 },
+    });
+    const { client, pc, commands } = session;
+    const now = Date.now;
+    try {
+      await answerOffer(session);
+      await client.startScreen();
+      await answerOffer(session);
+      const hardware = [
+        ...client.snapshot().localStream.getTracks(),
+        ...client.snapshot().localScreen.getTracks(),
+      ];
+      Date.now = () => now() + 61000;
+      pc.connectionState = "failed";
+      pc.onconnectionstatechange();
+      pc.onconnectionstatechange();
+      await client.queue;
+      assert.ok(client.snapshot().recoveringRelay);
+      const join = commands.at(-1);
+      assert.equal(join.type, "media.join");
+      const muted = client.changeSource("microphone", false);
+      const stopped = client.changeSource("camera", false);
+      assert.ok(
+        !client.snapshot().microphoneEnabled &&
+          !client.snapshot().cameraEnabled,
+      );
+      assert.ok(
+        client.snapshot().screenSharing,
+        "turning off a device cannot hide the active share stop button",
+      );
+      const screen = client.stopScreen();
+      assert.ok(hardware.every((t) => t.readyState === "ended"));
+      await Promise.all([muted, stopped, screen]);
+      await client.changeSource("microphone", true);
+      await client.changeSource("camera", true);
+      if (denied) {
+        client.handle({
+          type: "error",
+          replyTo: join.id,
+          data: { code: "unauthorized" },
+        });
+        await client.queue;
+        assert.ok(!client.snapshot().active);
+        assert.equal(
+          commands.filter((c) => c.type === "media.offer").length,
+          2,
+        );
+      } else {
+        const fresh = await replacement(session);
+        const offer = commands.at(-1);
+        assert.equal(offer.type, "media.offer");
+        assert.deepEqual(offer.data.publications, []);
+        await answerOffer(fresh);
+        assert.ok(client.snapshot().active);
+        assert.ok(fresh.pc.transceivers.every((t) => t.sender.track === null));
+      }
+      assert.equal(captures, 1);
+      assert.equal(commands.filter((c) => c.type === "media.join").length, 2);
+      assert.ok(!client.snapshot().recoveringRelay);
+    } finally {
+      Date.now = now;
+      client.stop();
+    }
+  }
+});
+
+await test("a renewed relay with an active catalog but no negotiated SSRC or received RTP gets at most one repair", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const scenario of [
+    "empty",
+    "ssrc",
+    "rtp",
+    "left",
+    "offline",
+    "stopped",
+    "busy",
+    "unavailable",
+    "late",
+    "stalled",
+  ]) {
+    install();
+    const session = await joined({
+      capture: false,
+      ice: { iceTransportPolicy: "all" },
+    });
+    const { client, commands } = session;
+    const joins = () => commands.filter((c) => c.type === "media.join").length;
+    const configure = async () => {
+      const id = randomUUID();
+      const tracks =
+        scenario === "empty"
+          ? []
+          : [
+              {
+                id: randomUUID(),
+                participantId: randomUUID(),
+                mediaPeerId: id,
+                streamId: id,
+                kind: "video",
+                source: "camera",
+              },
+            ];
+      const fresh = await replacement(session, {
+        tracks: scenario === "late" ? [] : tracks,
+      });
+      fresh.pc.remoteDescription = {
+        type: "answer",
+        sdp:
+          "v=0\r\nm=video 9 RTP/SAVPF 96\r\n" +
+          (scenario === "ssrc" ? "a=ssrc:17 cname:test\r\n" : ""),
+      };
+      fresh.pc.getStats = async () => {
+        if (scenario === "unavailable") throw new Error("gone");
+        return new Map([
+          [
+            0,
+            {
+              type: "inbound-rtp",
+              packetsReceived: scenario === "rtp" ? 1 : 0,
+            },
+          ],
+        ]);
+      };
+      await answerOffer(fresh);
+      if (scenario === "late") {
+        client.handle({
+          type: "media.tracks",
+          data: { mediaPeerId: fresh.peerID, revision: 1, tracks },
+        });
+        await client.queue;
+      }
+      return fresh;
+    };
+    const advance = async () => {
+      t.mock.timers.tick(3100);
+      await Promise.resolve();
+      await client.queue;
+    };
+    try {
+      await answerOffer(session);
+      client.switchToRelay();
+      await client.queue;
+      const fresh = await configure();
+      if (scenario === "left") {
+        client.handle({
+          type: "media.tracks",
+          data: { mediaPeerId: fresh.peerID, revision: 1, tracks: [] },
+        });
+        await client.queue;
+      }
+      if (scenario === "offline") navigator.onLine = false;
+      if (scenario === "stopped") client.stop();
+      if (scenario === "busy") {
+        client.configure({ hideParticipantVideo: true });
+        await client.queue;
+      }
+      t.mock.timers.tick(1000);
+      assert.equal(joins(), 2);
+      await advance();
+      const expectedRepair = scenario === "stalled" || scenario === "late";
+      assert.equal(joins(), expectedRepair ? 3 : 2, scenario);
+      if (expectedRepair) {
+        const repaired = await configure();
+        await advance();
+        assert.equal(joins(), 3);
+        assert.equal(repaired.pc.options.iceTransportPolicy, "relay");
+        assert.ok(
+          !client.snapshot().cameraEnabled &&
+            !client.snapshot().microphoneEnabled,
+        );
+      }
+    } finally {
+      client.stop();
+    }
+  }
 });

@@ -2,7 +2,8 @@ import { readFile, writeFile, mkdir, realpath } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
-import { sourceInputs, sha256 } from "./source-inputs.mjs";
+import { sourceInputs } from "./source-inputs.mjs";
+import { collectSboms } from "./collect-sboms.mjs";
 import { inspectMachO } from "../macos-package-policy.mjs";
 
 const repository = fileURLToPath(new URL("../../..", import.meta.url));
@@ -51,17 +52,8 @@ export async function collectMacOSBuildEvidence(output, targetArch) {
     electron: JSON.parse(await readFile(path.join(electronRoot, "package.json"), "utf8")).version,
     electronBuilder: JSON.parse(await readFile(path.join(repository, "desktop/node_modules/electron-builder/package.json"), "utf8")).version,
   };
-  const sboms = [];
   await mkdir(output, { recursive: true });
-  for (const workspace of ["frontend", "desktop"]) for (const scope of ["production", "all"]) {
-    const result = execute("npm", ["sbom", "--sbom-format", "cyclonedx", ...(scope === "production" ? ["--omit", "dev"] : [])],
-      { cwd: path.join(repository, workspace), maxBuffer: 32 * 1024 * 1024 });
-    const bom = JSON.parse(result.stdout);
-    if (bom.bomFormat !== "CycloneDX") throw new Error("Invalid macOS CI SBOM");
-    const file = `${workspace}-${scope}.cdx.json`, bytes = JSON.stringify(bom, null, 2) + "\n";
-    await writeFile(path.join(output, file), bytes, { flag: "wx" });
-    sboms.push({ file, sha256: sha256(bytes) });
-  }
+  const sboms = await collectSboms(repository, output);
   const report = { schemaVersion: 1, ...host, ...source, toolchain, sboms,
     collectedAt: new Date().toISOString(), runnerImage: process.env.ImageOS || null,
     runnerImageVersion: process.env.ImageVersion || null, githubRunId: process.env.GITHUB_RUN_ID || null,

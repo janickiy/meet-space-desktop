@@ -1,7 +1,6 @@
 import {
   memo,
   useEffect,
-  useEffectEvent,
   useRef,
   useState,
   type CSSProperties,
@@ -19,6 +18,7 @@ import {
   Settings,
   ShieldCheck,
   MonitorUp,
+  Network,
   ScreenShareOff,
   Radio,
   RefreshCw,
@@ -26,7 +26,7 @@ import {
   VideoOff,
 } from "lucide-react";
 import type { useRealtime } from "../realtime";
-import { useMedia } from "../useMedia";
+import { useMedia, useMediaAutoStart } from "../useMedia";
 import { Button, ErrorNotice } from "./ui";
 import { ConferenceControlButton } from "./conference/ConferenceControlButton";
 import type { Participant } from "../types";
@@ -421,17 +421,18 @@ export function RealtimePanel({
     live.state?.participantId === membership.id
       ? live.state.connectionId
       : undefined;
-  const startRoomMedia = useEffectEvent(() => {
+  useMediaAutoStart(conferenceId, connectionId, () => {
     // Only an explicit prejoin can enable local capture. Reopening an active
     // room or getting a new realtime connection starts as a receiver.
-    const captureDevices = consumeMediaEntry(conferenceId);
-    if (captureDevices || compactControls) {
-      media.start(captureDevices, preferences);
+    const granted = consumeMediaEntry(
+      conferenceId,
+      user?.id || "guest",
+      preferences,
+    );
+    if (granted || compactControls) {
+      media.start(!!granted, { ...preferences, ...granted });
     }
   });
-  useEffect(() => {
-    if (connectionId) startRoomMedia();
-  }, [conferenceId, connectionId, compactControls]);
   const hasSelection = hasDevicePreferences(user?.id || "guest");
   const [selectedLayout, setLayout] = useState<"gallery" | "speaker">();
   const [compactViewport, setCompactViewport] = useState(
@@ -577,15 +578,29 @@ export function RealtimePanel({
     onlineIds.has(membership.id)
       ? (speaking.get(membership.id) ?? 0)
       : 0;
+  const deviceControlBusy =
+    connectionProblem || media.view.controlBusy || (media.running && busy);
+  const microphoneDisabled =
+    membership.microphoneBlocked ||
+    (deviceControlBusy &&
+      !(media.view.recoveringRelay && media.view.microphoneEnabled));
+  const cameraDisabled =
+    membership.cameraBlocked ||
+    (deviceControlBusy &&
+      !(media.view.recoveringRelay && media.view.cameraEnabled));
   useEffect(() => {
-    if (!shortcutsEnabled || connectionProblem || !media.running || busy)
+    if (
+      !shortcutsEnabled ||
+      !media.running ||
+      (microphoneDisabled && cameraDisabled)
+    )
       return;
     const onKeyDown = (event: KeyboardEvent) => {
       const key = meetingShortcut(event, ["m", "v"]);
-      if (key === "m" && !membership.microphoneBlocked) {
+      if (key === "m" && !microphoneDisabled) {
         event.preventDefault();
         void media.microphone(!media.view.microphoneEnabled);
-      } else if (key === "v" && !membership.cameraBlocked) {
+      } else if (key === "v" && !cameraDisabled) {
         event.preventDefault();
         void media.camera(!media.view.cameraEnabled);
       }
@@ -593,40 +608,53 @@ export function RealtimePanel({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    busy,
-    connectionProblem,
+    cameraDisabled,
+    microphoneDisabled,
     media,
     media.running,
     media.view.microphoneEnabled,
     media.view.cameraEnabled,
-    membership.microphoneBlocked,
-    membership.cameraBlocked,
     shortcutsEnabled,
   ]);
   const reconnectButton = (
-    <Button
-      variant="secondary"
-      className={
-        reconnectTarget
-          ? "room-header-action room-header-reconnect"
-          : "room-reconnect-control"
-      }
-      aria-label="Переподключиться"
-      title="Переподключиться"
-      disabled={!online}
-      onClick={() => {
-        media.stop();
-        live.reconnect();
-      }}
-    >
-      <RefreshCw size={20} aria-hidden="true" />
-      <span className="sr-only">Переподключиться</span>
-    </Button>
+    <>
+      {media.view.canUseRelay && (
+        <Button
+          variant="secondary"
+          className={
+            reconnectTarget ? "room-header-action" : "room-reconnect-control"
+          }
+          aria-label="Переподключиться через TURN"
+          title="При потере звука или видео переподключиться через TURN"
+          disabled={!online || media.view.controlBusy}
+          onClick={media.switchToRelay}
+        >
+          <Network size={20} aria-hidden="true" />
+          <span className="sr-only">Переподключиться через TURN</span>
+        </Button>
+      )}
+      <Button
+        variant="secondary"
+        className={
+          reconnectTarget
+            ? "room-header-action room-header-reconnect"
+            : "room-reconnect-control"
+        }
+        aria-label="Переподключиться"
+        title="Переподключиться"
+        disabled={!online}
+        onClick={() => {
+          media.stop();
+          live.reconnect();
+        }}
+      >
+        <RefreshCw size={20} aria-hidden="true" />
+        <span className="sr-only">Переподключиться</span>
+      </Button>
+    </>
   );
   const renderControls = (children: ReactNode) =>
     controlsTarget ? createPortal(children, controlsTarget) : children;
-  const deviceControlBusy =
-    connectionProblem || media.view.controlBusy || (media.running && busy);
   const toggleDevice = (source: "microphone" | "camera") => {
     if (media.running) {
       if (source === "microphone")
@@ -771,7 +799,7 @@ export function RealtimePanel({
             >
               <ConferenceControlButton
                 className="conference-room-control-media room-microphone-control"
-                disabled={deviceControlBusy || membership.microphoneBlocked}
+                disabled={microphoneDisabled}
                 aria-pressed={media.view.microphoneEnabled}
                 aria-label={
                   media.view.microphoneEnabled
@@ -801,7 +829,7 @@ export function RealtimePanel({
               />
               <ConferenceControlButton
                 className="conference-room-control-media room-camera-control"
-                disabled={deviceControlBusy || membership.cameraBlocked}
+                disabled={cameraDisabled}
                 aria-pressed={media.view.cameraEnabled}
                 aria-label={
                   media.view.cameraEnabled
@@ -903,7 +931,7 @@ export function RealtimePanel({
                 <>
                   <Button
                     variant="secondary"
-                    disabled={busy || membership.microphoneBlocked}
+                    disabled={microphoneDisabled}
                     aria-pressed={media.view.microphoneEnabled}
                     aria-label={
                       media.view.microphoneEnabled
@@ -939,7 +967,7 @@ export function RealtimePanel({
                   </Button>
                   <Button
                     variant="secondary"
-                    disabled={busy || membership.cameraBlocked}
+                    disabled={cameraDisabled}
                     aria-pressed={media.view.cameraEnabled}
                     aria-label={
                       media.view.cameraEnabled

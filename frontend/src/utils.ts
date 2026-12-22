@@ -132,20 +132,29 @@ function clearDesktopBrowserSession() {
   }
 }
 
-/** Contains only an explicit logout marker; credentials never enter localStorage. */
-export function hasLogoutMarker(): boolean {
+function readLogoutMarker(): string | null {
   try {
-    return localStorage.getItem(logoutStorageKey()) !== null;
+    return localStorage.getItem(logoutStorageKey());
   } catch {
-    return false;
+    return null;
   }
 }
 
-export function markLogout(): void {
+export function hasLogoutMarker(): boolean {
+  return readLogoutMarker() !== null;
+}
+
+/** Desktop guests have no saved cookie. Never retry against another account. */
+export function shouldRetryAccountLogout(): boolean {
+  const marker = readLogoutMarker();
+  return marker !== null && !(isDesktopBuild && marker.startsWith("guest:"));
+}
+
+export function markLogout(guest = false): void {
   try {
     localStorage.setItem(
       logoutStorageKey(),
-      `${Date.now()}:${crypto.randomUUID()}`,
+      `${isDesktopBuild && guest ? "guest:" : ""}${Date.now()}:${crypto.randomUUID()}`,
     );
   } catch {
     /* The current tab still clears its in-memory session. */

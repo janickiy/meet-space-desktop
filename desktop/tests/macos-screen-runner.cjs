@@ -121,6 +121,8 @@ function pattern() {
   const output = path.resolve(process.argv[3] || path.join(__dirname, '../artifacts/macos-stage04/native'));
   const scenario = process.argv[4] || 'window-app-stop';
   if (!['window-app-stop', 'cancel', 'window-source-gone', 'window-multi-display'].includes(scenario)) throw new Error('Unknown native screen scenario');
+  const automatic = process.argv[5] === '--automatic';
+  if ((process.argv[5] && !automatic) || process.argv.length > 6) throw new Error('Unknown native screen option');
   await fs.mkdir(output, { recursive: true });
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'meetspace-macos-screen-'));
   try {
@@ -132,7 +134,7 @@ function pattern() {
     await fs.writeFile(path.join(rendererRoot, 'pattern.html'), '<!doctype html><html><head><meta charset="utf-8"><title>MeetSpace macOS safe pattern</title><link rel="stylesheet" href="screen.css"></head><body><canvas width="960" height="560"></canvas><script src="pattern.js"></script></body></html>');
     await fs.writeFile(path.join(rendererRoot, 'pattern.js'), '(' + pattern.toString() + ')();');
     const config = path.join(temporary, 'config.json');
-    await fs.writeFile(config, JSON.stringify({ rendererRoot, profile, output, scenario }));
+    await fs.writeFile(config, JSON.stringify({ rendererRoot, profile, output, scenario, automatic }));
     const env = { ...process.env };
     for (const name of ['ELECTRON_RUN_AS_NODE', 'MEETSPACE_DESKTOP_DEV', 'MEETSPACE_DEV_CSP_NONCE', 'NODE_OPTIONS']) delete env[name];
     await new Promise((resolve, reject) => {

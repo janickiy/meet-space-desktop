@@ -1,10 +1,36 @@
 import { subscribeCaptureRelease } from "./platform/captureLifecycle";
 import { useDesktopRuntime } from "./platform/runtime";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { ConferenceMediaClient, emptyMediaView } from "./media";
 import type { MediaPolicy, MediaStartOptions } from "./media";
 import { api } from "./api";
 import type { useRealtime } from "./realtime";
+
+/** Start once for the committed room, after React's effect replay. */
+export function useMediaAutoStart(
+  conferenceId: string,
+  connectionId: string | undefined,
+  start: () => void,
+) {
+  const begin = useEffectEvent(start);
+  useEffect(() => {
+    if (!connectionId) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (active) begin();
+    });
+    return () => {
+      active = false;
+    };
+  }, [conferenceId, connectionId]);
+}
 
 /**
  * useMedia связывает состояние React с клиентом WebRTC и освобождает медиа при смене конференции или отключении.
@@ -81,7 +107,7 @@ export function useMedia(
       stop();
       setView(emptyMediaView());
     },
-    [live.state?.connectionId],
+    [conferenceId, live.state?.connectionId],
   );
   useEffect(
     /**
@@ -149,15 +175,16 @@ export function useMedia(
       view.screenSharing,
     ],
   );
-  live.onEvent.current =
-    /**
-     * Вложенный обработчик выполняет шаг «Вложенный обработчик» в состоянии связи и WebRTC-медиа.
-     *
-     * @args
-     *   - event — проверенный конверт события комнаты.
-     *
-     * @returns вычисленное значение: controller.current?.handle(event).
-     */ (event) => controller.current?.handle(event);
+  const listener = live.onEvent;
+  useLayoutEffect(() => {
+    const previous = listener.current;
+    const handle: typeof listener.current = (event) =>
+      controller.current?.handle(event);
+    listener.current = handle;
+    return () => {
+      if (listener.current === handle) listener.current = previous;
+    };
+  }, [listener]);
   /**
    * start подготавливает медиа-соединение и при явном разрешении захватывает устройства пользователя.
    *
@@ -200,6 +227,7 @@ export function useMedia(
         }
       },
       platform,
+      api.iceConfig,
     );
     controller.current = next;
     next.setPolicy(policyRef.current);
@@ -224,6 +252,7 @@ export function useMedia(
     start,
     stop,
     diagnostics,
+    switchToRelay: () => controller.current?.switchToRelay(),
     /**
      * microphone меняет активность или устройство микрофона.
      *

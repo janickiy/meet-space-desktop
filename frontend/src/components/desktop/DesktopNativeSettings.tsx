@@ -121,6 +121,15 @@ export function DesktopNativeSettings() {
                   Системные уведомления недоступны в этой среде.
                 </span>
               )}
+              {settings.notificationsSupported &&
+                settings.nativeNotifications &&
+                settings.notificationDeliveryFailed && (
+                  <span className="field-hint" role="status">
+                    macOS не показала последнее уведомление. Проверьте
+                    разрешение для MeetSpace в разделе «Уведомления» системных
+                    настроек. События доступны в приложении.
+                  </span>
+                )}
             </span>
           </label>
           <label className="desktop-native-toggle preference-option">

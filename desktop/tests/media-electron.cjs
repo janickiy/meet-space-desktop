@@ -179,10 +179,14 @@ const { createCertificates, createFixture, PASSWORD } = require("./fixtures/http
       assert.equal(request.userGesture, true);
       callback({ video: request.frame });
     });
-    const captured = await js("navigator.mediaDevices.getDisplayMedia({video:true,audio:false}).then(s=>{const t=s.getVideoTracks()[0];const value={live:t.readyState==='live',kind:t.kind};s.getTracks().forEach(track=>track.stop());return {...value,ended:t.readyState==='ended'}})", true);
-    assert.deepEqual(captured, { live: true, kind: "video", ended: true });
+    const displayCycles = Number(process.env.MEETSPACE_TEST_DISPLAY_CYCLES ?? 1);
+    assert.ok(Number.isInteger(displayCycles) && displayCycles >= 1 && displayCycles <= 50);
+    for (let cycle = 0; cycle < displayCycles; cycle++) {
+      const captured = await js("navigator.mediaDevices.getDisplayMedia({video:true,audio:false}).then(s=>{const t=s.getVideoTracks()[0];const value={live:t.readyState==='live',kind:t.kind};s.getTracks().forEach(track=>track.stop());return {...value,ended:t.readyState==='ended'&&!s.active}})", true);
+      assert.deepEqual(captured, { live: true, kind: "video", ended: true });
+    }
     checks.push("separate own-tab synthetic handler exercises real getDisplayMedia track creation and cleanup");
-    console.log(JSON.stringify({ result: "PASS", checks, outputProbe: output, platform: process.platform, arch: process.arch,
+    console.log(JSON.stringify({ result: "PASS", checks, displayCycles, outputProbe: output, platform: process.platform, arch: process.arch,
       electron: process.versions.electron, physicalDevicesUsed: false, desktopPixelsCaptured: false,
       nativeDisplayTestDoubles: ["desktopCapturer.getSources", "displayCaptureMode"],
       linuxPortalTested: false, physicalSleepTested: false, windowsRuntimeTested: false }));

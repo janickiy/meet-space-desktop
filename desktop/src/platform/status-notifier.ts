@@ -92,7 +92,17 @@ export async function statusNotifierRegistered(query: StatusNotifierQuery, pid: 
       const slash = item.indexOf("/");
       const name = slash < 0 ? item : item.slice(0, slash);
       if (!busName.test(name) || (slash >= 0 && !itemPath.test(item.slice(slash)))) continue;
-      if (!checked.has(name)) checked.set(name, scalar(await call(query, signal, "GetConnectionUnixProcessID", name), "u"));
+      if (!checked.has(name)) {
+        try {
+          checked.set(name, scalar(await call(query, signal, "GetConnectionUnixProcessID", name), "u"));
+        } catch {
+          // A different application may exit between the snapshot and our PID
+          // lookup. Only skip it if the session bus confirms it has no owner.
+          if (signal.aborted || scalar(await call(query, signal, "NameHasOwner", name), "b") !== false) return false;
+          checked.set(name, undefined);
+        }
+      }
+      if (signal.aborted) return false;
       if (checked.get(name) === pid) { ownItem = true; break; }
     }
     if (!ownItem) return false;

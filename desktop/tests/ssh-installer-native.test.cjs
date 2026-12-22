@@ -10,6 +10,9 @@ const { SshError } = require('../dist/ssh/types');
 const { createCertificateFixture, hasOpenSSL } = require('./fixtures/tls.cjs');
 const bundleRoot = path.join(__dirname, '../resources/server-installer/v1');
 const manifest = InstallerBundle.fromDirectory(bundleRoot).manifest;
+const webManifest = InstallerBundle.web(bundleRoot).manifest;
+const webHash = sha256(canonicalJson(webManifest));
+const webFlags = {allowSharedNginx: true, allowAlternateHttps: true};
 const endpoint = { host: 'vps.example.com', port: 22, user: 'root' };
 const options = { domain: 'meet.example.com', publicIpv4: '8.8.8.8', acmeEmail: '' };
 const keyBytes = Buffer.concat([Buffer.from([0,0,0,11]), Buffer.from('ssh-ed25519'), Buffer.from([0,0,0,32]), Buffer.alloc(32, 1)]);
@@ -19,14 +22,20 @@ function probe(changes = {}) { return JSON.stringify({ protocol: 'MSPF2', kernel
 function planFixture(selectedOptions = options, recipe = InstallerBundle.fromDirectory(bundleRoot).manifest) {
   const prebuilt = selectedOptions.imageMode === 'images';
   const sourceLock = { repository: 'janickiy/meet-space', channel: 'prebuilt', ref: 'v1.2.3', version: 'v1.2.3', commit: 'a'.repeat(40), builtAt: '2026-10-24T00:00:00Z', sourceUrl: 'https://codeload.github.com/janickiy/meet-space/tar.gz/' + 'a'.repeat(40), sourceSha256: 'b'.repeat(64), sourceFiles: recipe.sourceFiles };
-  const manifest = prebuilt ? { ...recipe, backendTag: sourceLock.ref, ...Object.fromEntries(['version','commit','builtAt','sourceUrl','sourceSha256','sourceFiles'].map(key => [key,sourceLock[key]])) } : recipe;
+  const web = recipe.sourcePolicy === 'github-default-branch-v1';
+  if (web && !prebuilt) Object.assign(sourceLock, {channel: 'default-branch', ref: 'main', version: '0.6.2-source.aaaaaaaaaaaa'});
+  const manifest = prebuilt || web ? { ...recipe, backendTag: prebuilt ? sourceLock.ref : null, ...Object.fromEntries(['version','commit','builtAt','sourceUrl','sourceSha256','sourceFiles'].map(key => [key,sourceLock[key]])) } : recipe;
   const now = Math.floor(Date.now()/1000);
   const p = { schema: 1, installerVersion: '1.0.0', releaseVersion: manifest.version, commit: manifest.commit, backendTag: manifest.backendTag, releaseSha256: sha256(canonicalJson(manifest)), runnerSha256: manifest.runnerSha256, options, platform: { os:'ubuntu', osVersion:'24.04', arch:'arm64', cpus:4, memoryKiB:8*1048576 }, root:'/opt/meetspace', project:'meetspace', docker:{installed:false}, dockerPackages:manifest.dockerPackagesByUbuntu['24.04'].arm64, dnsAddresses:[selectedOptions.publicIpv4], existingJobId:null, existingPlanHash:null, issuedAt:now, expiresAt:now+900, actions:['install-docker','fetch-verified-source','build-and-pin-images','generate-secrets','private-volumes','backup-and-migrate','acme-https-wss','authenticated-turn','readiness'], resourceProfile:'standard' };
   p.options = selectedOptions;
   if (selectedOptions.tlsMode === 'custom') p.actions[p.actions.indexOf('acme-https-wss')] = 'custom-https-wss';
-  if (prebuilt) {
+  if (web || prebuilt) {
     p.sourceLock = sourceLock; p.recipeSha256 = sha256(canonicalJson(recipe));
-    p.imageLock = { repository: 'janickiy/meet-space', version: sourceLock.version, commit: sourceLock.commit, platform: 'linux/arm64', url: 'https://github.com/janickiy/meet-space/releases/download/v1.2.3/meetspace-v1.2.3-linux-arm64.tar.gz', sha256: 'd'.repeat(64), indexSha256: 'e'.repeat(64), sizeBytes: 1048576 };
+  }
+  if (web) p.ports = {tcp:[80,443,3478,5349,50010],udp:['3478','50010','49160-49259']};
+  if (prebuilt) {
+    const repository = recipe.prebuiltRepository ?? 'janickiy/meet-space';
+    p.imageLock = { repository, version: sourceLock.version, commit: sourceLock.commit, platform: 'linux/arm64', url: `https://github.com/${repository}/releases/download/v1.2.3/meetspace-v1.2.3-linux-arm64.tar.gz`, sha256: 'd'.repeat(64), indexSha256: 'e'.repeat(64), sizeBytes: 1048576 };
     p.actions[p.actions.indexOf('build-and-pin-images')] = 'download-verify-load-images';
   }
   return { ...p, hash:sha256(canonicalJson(p)) };
@@ -40,8 +49,9 @@ async function fixture(t) {
     async installer(e,c,p,payload,signal){
       const encoded=/base64\.b64decode\('([A-Za-z0-9+/=]+)'\)/.exec(payload.toString())[1];
       const {action,request,bundle}=JSON.parse(Buffer.from(encoded,'base64'));calls.push(action);requests.push({action,request,releaseSha256:sha256(Buffer.from(bundle['release.json'],'base64'))});owned.push(c);if(error)throw error;
-      if(action==='plan'){const result=planFixture(request.options);plans.push(result);return JSON.stringify({protocol:'MSI1',ok:true,result})}
-      const plan=plans.at(-1)??planFixture();
+      const recipe=JSON.parse(Buffer.from(bundle['release.json'],'base64'));
+      if(action==='plan'){const result=planFixture(request.options,recipe);plans.push(result);return JSON.stringify({protocol:'MSI1',ok:true,result})}
+      const plan=plans.findLast(item => item.runnerSha256 === recipe.runnerSha256) ?? planFixture(options,recipe);
       return JSON.stringify({protocol:'MSI1',ok:true,result:{jobId:request.jobId,planHash:request.planHash??request.confirmedPlanHash,commit:plan.commit,domain:plan.options.domain,releaseVersion:plan.releaseVersion,state:statusState,phase:statusState==='completed'?'readiness':'images',completedPhases:statusState==='completed'?[...installPhases]:['docker','source'],events:[]}})
     },dispose(){calls.push('dispose')},
   };
@@ -97,6 +107,21 @@ test('custom certificate binds the plan, skips ACME consent and never persists p
   assert.equal(f.requests.at(-1).request.tlsCertificate, undefined);
 });
 
+test('a mismatched SAN gives a domain-specific local error before SSH planning', { skip: !hasOpenSSL }, async t => {
+  const generated = createCertificateFixture(t);
+  const tlsCertificate = { fullchain: generated.fullchain, privateKey: generated.privateKey };
+  const f = await fixture(t);
+  await trusted(f);
+  const count = f.calls.length;
+  const state = await f.controller.invoke('plan', {
+    options: { ...options, domain: 'other.example.com', tlsMode: 'custom' }, tlsCertificate,
+  });
+  assert.equal(state.error.code, 'TLS_CERTIFICATE_INVALID');
+  assert.equal(state.error.message, 'Сертификат не подходит для указанного домена MeetSpace.');
+  assert.equal(f.calls.length, count);
+  assert.equal(f.requests.length, 0);
+});
+
 test('custom certificate cannot be changed after plan confirmation or injected into other actions', { skip: !hasOpenSSL }, async t => {
   const generated = createCertificateFixture(t);
   const tlsCertificate = { fullchain: generated.fullchain, privateKey: generated.privateKey };
@@ -135,7 +160,7 @@ test('planning without an IPv4 input derives it from a fresh authenticated prefl
   const state = await f.controller.invoke('plan', { options: automatic });
   assert.equal(state.error, undefined);
   assert.equal(state.preflight.publicIpv4, publicIpv4);
-  assert.deepEqual(f.requests.find(item => item.action === 'plan').request.options, options);
+  assert.deepEqual(f.requests.find(item => item.action === 'plan').request.options, { ...options, ...webFlags });
   assert.equal(f.calls.filter(call => call === 'probe').length, 2);
   assert.equal(state.plan.options.publicIpv4, publicIpv4);
   f.transport.probe = async () => probe({ hostIps: ['1.1.1.1'], domainIps: ['1.1.1.1'] });
@@ -193,7 +218,7 @@ test('read-only plan fallback rediscovers a legacy job and binds subsequent cont
     const message = decodePayload(args[3]);
     observed.push({ action: message.action, release: sha256(Buffer.from(message.bundle['release.json'], 'base64')) });
     assert.deepEqual(args[0], endpoint); assert.equal(args[2].fingerprint, pin.fingerprint);
-    if (message.action === 'plan') return observed.length === 1 ? remoteFailure('PLAN_CHANGED') : reply(plan);
+    if (message.action === 'plan') return observed.length <= 2 ? remoteFailure('PLAN_CHANGED') : reply(plan);
     return original(...args);
   };
   const state = await f.controller.invoke('plan', { options });
@@ -201,6 +226,7 @@ test('read-only plan fallback rediscovers a legacy job and binds subsequent cont
   assert.equal(state.ticket.jobId, plan.existingJobId);
   assert.equal(state.ticket.planHash, plan.existingPlanHash);
   assert.deepEqual(observed, [
+    { action: 'plan', release: webHash },
     { action: 'plan', release: sha256(canonicalJson(manifest)) },
     { action: 'plan', release: PREVIOUS_SOURCE_INSTALLER_RELEASE_SHA256 },
   ]);
@@ -220,7 +246,7 @@ test('read-only plan fallback rediscovers a legacy job and binds subsequent cont
   assert.equal(observed.at(-1).release, PREVIOUS_SOURCE_INSTALLER_RELEASE_SHA256);
 });
 
-test('older source job can be rediscovered after both newer recipes reject it without changing its options or hash', async t => {
+test('older source job can be rediscovered after newer recipes reject it without changing its options or hash', async t => {
   const f = await fixture(t); await trusted(f);
   const plan = legacyExistingPlan(LEGACY_INSTALLER_RELEASE_SHA256), observed = [];
   f.transport.installer = async (...args) => {
@@ -235,7 +261,7 @@ test('older source job can be rediscovered after both newer recipes reject it wi
   assert.equal(state.error, undefined);
   assert.equal(state.plan.imageMode, 'source');
   assert.equal(state.ticket.planHash, plan.existingPlanHash);
-  assert.deepEqual(observed.map(item => item.recipeHash), [sha256(canonicalJson(manifest)), PREVIOUS_SOURCE_INSTALLER_RELEASE_SHA256, LEGACY_INSTALLER_RELEASE_SHA256]);
+  assert.deepEqual(observed.map(item => item.recipeHash), [webHash, sha256(canonicalJson(manifest)), PREVIOUS_SOURCE_INSTALLER_RELEASE_SHA256, LEGACY_INSTALLER_RELEASE_SHA256]);
 });
 
 test('new prebuilt selection always requests latest and preserves its resolved archive across apply and recovery', async t => {
@@ -246,7 +272,7 @@ test('new prebuilt selection always requests latest and preserves its resolved a
   assert.equal(state.plan.imageMode, 'images');
   assert.equal(state.plan.imageArchiveSha256, 'd'.repeat(64));
   assert.equal(state.plan.imageArchiveBytes, 1048576);
-  assert.deepEqual(f.requests.find(item => item.action === 'plan').request.options, { ...selected, imageRelease: 'latest' });
+  assert.deepEqual(f.requests.find(item => item.action === 'plan').request.options, { ...selected, imageRelease: 'latest', ...webFlags });
   assert.equal(state.plan.options.imageRelease, 'latest');
   const applied = await f.controller.invoke('apply', { confirmedPlanHash: state.plan.hash, confirmDockerInstall: true, acceptAcmeTerms: true });
   assert.equal(applied.error, undefined);
@@ -283,7 +309,7 @@ test('invalid image choices fail before plan dispatch and prebuilt failure never
     const f = await fixture(t); await trusted(f); let calls = 0;
     f.transport.installer = async (...args) => { calls++; assert.equal(decodePayload(args[3]).request.options.imageMode, 'images'); return remoteFailure(code); };
     const state = await f.controller.invoke('plan', { options: { ...options, imageMode: 'images', imageRelease: 'latest' } });
-    assert.equal(state.error.code, code); assert.equal(calls, ['PLAN_CHANGED', 'EXISTING_INSTALLATION'].includes(code) ? 2 : 1); assert.equal(state.ticket, undefined);
+    assert.equal(state.error.code, code); assert.equal(calls, ['PLAN_CHANGED', 'EXISTING_INSTALLATION'].includes(code) ? 3 : 1); assert.equal(state.ticket, undefined);
   }
 });
 
@@ -305,7 +331,7 @@ test('read-only image recovery uses only the prior image recipe and preserves th
   };
   const state = await f.controller.invoke('plan', { options: { ...selected, tlsMode: 'letsencrypt' } });
   assert.equal(state.error, undefined);
-  assert.deepEqual(observed, [sha256(canonicalJson(manifest)), PREVIOUS_PREBUILT_INSTALLER_RELEASE_SHA256]);
+  assert.deepEqual(observed, [webHash, sha256(canonicalJson(manifest)), PREVIOUS_PREBUILT_INSTALLER_RELEASE_SHA256]);
   assert.equal(state.ticket.planHash, plan.existingPlanHash);
   assert.equal(state.plan.options.tlsMode, undefined);
 });
@@ -320,12 +346,12 @@ test('legacy fallback rejects fresh installs and invalid or changed-option recov
     const plan = legacyExistingPlan(); mutate(plan);
     plan.hash = sha256(canonicalJson(Object.fromEntries(Object.entries(plan).filter(([key]) => key !== 'hash'))));
     let calls = 0;
-    f.transport.installer = async () => ++calls === 1 ? remoteFailure('EXISTING_INSTALLATION') : reply(plan);
+    f.transport.installer = async () => ++calls <= 2 ? remoteFailure('EXISTING_INSTALLATION') : reply(plan);
     const state = await f.controller.invoke('plan', { options });
     assert.equal(state.error.code, 'PLAN_INVALID'); assert.equal(state.ticket, undefined); assert.equal(state.plan, undefined);
-    assert.equal(calls, 2);
+    assert.equal(calls, 3);
     assert.equal((await f.controller.invoke('apply', { confirmedPlanHash: plan.hash, acceptAcmeTerms: true, confirmDockerInstall: true })).error.code, 'CONFIRMATION');
-    assert.equal(calls, 2);
+    assert.equal(calls, 3);
   }
 });
 
@@ -344,7 +370,7 @@ test('a changed legacy plan is still rejected after the current recipe mismatch'
   const f = await fixture(t); await trusted(f); let calls = 0;
   f.transport.installer = async () => { calls++; return remoteFailure('PLAN_CHANGED'); };
   const state = await f.controller.invoke('plan', { options });
-  assert.equal(calls, 1 + RECOVERY_INSTALLER_RELEASE_SHA256S.length); assert.equal(state.error.code, 'PLAN_CHANGED');
+  assert.equal(calls, 2 + RECOVERY_INSTALLER_RELEASE_SHA256S.length); assert.equal(state.error.code, 'PLAN_CHANGED');
   assert.equal(state.ticket, undefined); assert.equal(state.plan, undefined);
 });
 
@@ -448,7 +474,7 @@ test('an existing legacy ticket survives an app update and keeps its signed bund
   const fresh = await restored.invoke('plan', { options });
   assert.equal(fresh.error, undefined);
   assert.equal(f.requests.at(-1).action, 'plan');
-  assert.equal(f.requests.at(-1).releaseSha256, sha256(canonicalJson(manifest)));
+  assert.equal(f.requests.at(-1).releaseSha256, webHash);
 });
 
 test('unknown or changed saved recipes cannot trigger an installer request', async t => {
@@ -489,4 +515,132 @@ test('detach while persisting a recovery ticket prevents a later remote apply', 
     assert.equal(f.calls.includes('apply'),false);assert.equal(f.controller.state().hasCredentials,false);
     const saved=JSON.parse(await fs.readFile(path.join(f.storageDir,'ssh-install-ticket.json'),'utf8'));assert.equal(saved.planHash,s.plan.hash);
   } finally {vault.atomicWrite=original}
+});
+
+function signedRunnerFixtures() {
+  const { spawnSync } = require('node:child_process');
+  const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3',
+    ['-B', path.join(__dirname, 'ssh-installer-web.py')], {encoding:'utf8', timeout:15000});
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+test('signed runner and Desktop agree on shared Nginx, alternate HTTPS, occupied names and port drift', () => {
+  const cases = signedRunnerFixtures();
+  const bundle = InstallerBundle.web(bundleRoot);
+  for (const [key, httpsPort, httpMode, owner, loopback] of [
+    ['direct', 443], ['nginx', 443, undefined, undefined, 19081],
+    ['docker', 8444, 'direct', 'docker:edge'], ['httpOnly', 8443, 'nginx', 'caddy'],
+    ['external', 8443, 'external', 'haproxy'], ['external80', 443, 'external', ''],
+  ]) {
+    const {plan, origin} = cases[key];
+    const parsed = bundle.parsePlan(plan, {expectedOptions:options});
+    assert.equal(parsed.httpsPort, httpsPort);
+    assert.equal(parsed.publicOrigin, origin);
+    assert.equal(parsed.httpMode, httpMode);
+    assert.equal(parsed.owner443, owner);
+    assert.equal(parsed.nginxProxyPort, loopback);
+    assert.equal(InstallerBundle.forSavedPlan(bundleRoot, plan).parsePlan(plan).publicOrigin, origin);
+  }
+  for (const [key, port] of [['nginxImages',443], ['alternateImages',8443]]) {
+    const {plan, origin} = cases[key];
+    const review = bundle.parsePlan(plan, {expectedOptions:{...options, imageMode:'images', imageRelease:'latest'}});
+    assert.equal(review.httpsPort, port);
+    assert.equal(review.publicOrigin, origin);
+    assert.equal(review.imageArchiveBytes, 12345678);
+    assert.equal(review.version, '0.6.2-prebuilt.1');
+    assert.equal(plan.imageLock.repository, 'janickiy/meetspace_docker_built');
+  }
+  assert.equal(cases.occupiedDomain, 'NGINX_DOMAIN_OCCUPIED');
+  assert.equal(cases.full, 'HTTPS_PORT_UNAVAILABLE');
+  assert.equal(cases.changed, 'PLAN_CHANGED');
+  for (const [key, change] of [
+    ['docker', p => {p.ingress.httpsPort = p.ports.tcp[1] = 8543;}],
+    ['docker', p => {p.ingress.httpsPort = '8444';}],
+    ['docker', p => {p.ingress.owner443 = 'caddy\nsecret';}],
+    ['docker', p => {p.ingress.owner443 = 'a,b,c,d,e';}],
+    ['docker', p => {p.ingress.httpMode = 'other';}],
+    ['docker', p => {p.ingress.url = 'https://other.invalid';}],
+    ['docker', p => {p.ports.tcp[1] = 443;}],
+    ['docker', p => {delete p.options.allowAlternateHttps;}],
+    ['direct', p => {p.options.allowSharedNginx = false;}],
+    ['alternateImages', p => {p.imageLock.repository = 'janickiy/meet-space';}],
+    ['nginx', p => {p.ingress.loopbackPort = 19180;}],
+    ['nginx', p => {p.actions = p.actions.filter(a => a !== 'add-nginx-virtual-host-and-reload');}],
+  ]) {
+    const p = structuredClone(cases[key].plan);
+    change(p); delete p.hash; p.hash = sha256(canonicalJson(p));
+    assert.throws(() => bundle.parsePlan(p), e => e.code === 'PLAN_INVALID');
+  }
+});
+
+test('confirmed nonstandard origin survives apply, offline restore and status without re-planning', async t => {
+  const f = await fixture(t);
+  const {plan, origin} = signedRunnerFixtures().docker;
+  f.transport.probe = async () => probe({tcpPorts:[443,8443]});
+  await trusted(f);
+  f.transport.installer = async (...args) => {
+    const {action, request, bundle} = decodePayload(args[3]);
+    assert.equal(sha256(Buffer.from(bundle['release.json'], 'base64')), webHash);
+    if (action === 'plan') {
+      assert.deepEqual(request.options, {...options, ...webFlags});
+      return reply(plan);
+    }
+    if (action === 'apply') assert.deepEqual(request.plan, plan);
+    const completed = action === 'status';
+    return reply({jobId:request.jobId, planHash:plan.hash, commit:plan.commit, domain:options.domain,
+      releaseVersion:plan.releaseVersion, state:completed?'completed':'running', phase:completed?'readiness':'docker',
+      completedPhases:completed?[...installPhases]:[], events:[]});
+  };
+  const reviewed = await f.controller.invoke('plan',{options:{...options, tlsMode:'letsencrypt'}});
+  assert.equal(reviewed.plan.publicOrigin, 'https://meet.example.com:8444');
+  const applied = await f.controller.invoke('apply',{confirmedPlanHash:plan.hash, acceptAcmeTerms:true, confirmDockerInstall:true});
+  assert.equal(applied.ticket.publicOrigin, origin);
+  assert.equal(applied.ticket.port, 22);
+  await f.controller.invoke('detach');
+  const restored = new SshInstallerController({storageDir:f.storageDir,bundleRoot,transport:f.transport});
+  t.after(() => restored.dispose()); await restored.load();
+  assert.equal(restored.state().ticket.publicOrigin, origin);
+  const complete = await restored.invoke('status',{credentials});
+  assert.equal(complete.phase, 'completed');
+  assert.equal(complete.ticket.publicOrigin, origin);
+});
+
+test('a refused port recheck permits fresh planning, an ambiguous network failure keeps the ticket', async t => {
+  const f = await fixture(t);
+  const state = await planned(f);
+  const original = f.transport.installer;
+  const apply = hash => f.controller.invoke('apply',{confirmedPlanHash:hash,acceptAcmeTerms:true,confirmDockerInstall:true});
+  const filename = path.join(f.storageDir,'ssh-install-ticket.json');
+  f.transport.installer = async () => remoteFailure('PLAN_CHANGED');
+  const rejected = await apply(state.plan.hash);
+  assert.equal(rejected.ticket, undefined);
+  assert.equal(rejected.plan, undefined);
+  assert.match(rejected.error.message, /новый план/);
+  await assert.rejects(fs.stat(filename), {code:'ENOENT'});
+  f.transport.installer = original;
+  const fresh = await f.controller.invoke('plan',{options});
+  f.transport.installer = async () => {throw new SshError('NETWORK','disconnect');};
+  const disconnected = await apply(fresh.plan.hash);
+  assert.equal(disconnected.error.code, 'NETWORK');
+  assert.equal(JSON.parse(await fs.readFile(filename, 'utf8')).jobId, disconnected.ticket.jobId);
+});
+
+test('both live errors and detached job updates explain how to restore the challenge route', async t => {
+  const f = await fixture(t);
+  const reviewed = await planned(f);
+  const original = f.transport.installer;
+  f.transport.installer = async (...args) => {
+    const response = JSON.parse(await original(...args));
+    Object.assign(response.result, {state:'needs_recovery', phase:'docker', completedPhases:[], errorCode:'EXTERNAL_ACME_ROUTE'});
+    return JSON.stringify(response);
+  };
+  const paused = await f.controller.invoke('apply',{confirmedPlanHash:reviewed.plan.hash, acceptAcmeTerms:true, confirmDockerInstall:true});
+  assert.match(paused.status.errorMessage, /TCP 80/);
+  assert.match(paused.status.errorMessage, /\.well-known\/acme-challenge/);
+  f.transport.installer = async () => remoteFailure('EXTERNAL_ACME_ROUTE');
+  const retry = await f.controller.invoke('resume', {credentials, confirmedPlanHash:paused.ticket.planHash});
+  assert.equal(retry.error.message, paused.status.errorMessage);
+  assert.equal(retry.ticket.jobId, paused.ticket.jobId);
 });

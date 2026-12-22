@@ -45,3 +45,66 @@ test("disposing active playback cannot rearm an expiry timer while abort detache
     assert.equal(activeTimers.size, 0, "No 30-minute callback retains disposed entries after active stream abort");
   } finally { for (const timer of activeTimers) clearTimeout(timer); }
 });
+
+function ownershipFixture() {
+  const { NativeAssets } = require("../dist/downloads.js");
+  const { asset } = require("./fixtures/assets-fixture.cjs");
+  const active = new Map(), dialog = Promise.withResolvers(), opened = Promise.withResolvers();
+  const waiting = Promise.withResolvers();
+  const broker = {
+    nativeIdentity: () => ({}),
+    cancel(id) { active.get(id)?.abort(); },
+    async authorizeAsset({ id }) {
+      const controller = new AbortController();
+      active.set(id, controller);
+      return {
+        signal: controller.signal, filename: "fixture.mp4", mimeType: "video/mp4", playable: true,
+        check() { if (controller.signal.aborted) throw new Error("request_cancelled"); },
+        async request() {
+          waiting.resolve();
+          await new Promise(resolve => controller.signal.addEventListener("abort", resolve, { once: true }));
+          throw new Error("request_cancelled");
+        },
+        release() {
+          if (active.get(id) === controller) active.delete(id);
+          controller.abort();
+        },
+      };
+    },
+  };
+  const assets = new NativeAssets({ broker, cacheDir: "unused", emit() {},
+    chooseSavePath() { opened.resolve(); return dialog.promise; } });
+  const input = { id: randomUUID(), token: "fixture-marker", asset };
+  return { active, assets, dialog, input, opened, waiting };
+}
+
+test("an old save dialog cannot cancel a new playback using the same operation ID", async () => {
+  const { active, assets, dialog, input, opened } = ownershipFixture();
+  try {
+    const cancelled = assert.rejects(assets.save(input), /request_cancelled/);
+    await opened.promise;
+    assets.cancel(input.id);
+    await assets.open(input);
+    dialog.resolve(null);
+    await cancelled;
+    assert.equal(active.size, 1, "the current playback lease is still live");
+    assert.equal(assets.media.size, 1);
+  } finally { dialog.resolve(null); await assets.dispose(); }
+  assert.equal(active.size, 0);
+});
+
+test("an aborted media request awaiting headers cannot tear down its replacement", async () => {
+  const { active, assets, input, waiting } = ownershipFixture();
+  try {
+    const opened = await assets.open(input);
+    const pending = assets.handleMedia(new Request(opened.url));
+    await waiting.promise;
+    assets.close(input.id);
+    const [closed, replacement] = await Promise.all([pending, assets.open(input)]);
+    assert.equal(closed.status, 403);
+    assert.notEqual(opened.url, replacement.url);
+    assert.equal(active.size, 1);
+    assert.equal(assets.media.size, 1);
+  } finally { await assets.dispose(); }
+  assert.equal(active.size, 0);
+});

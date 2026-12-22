@@ -69,5 +69,34 @@
   "extensionPolicy": "certificate-choice-v1",
   "modifications": [
     "Desktop certificate-choice-v1: explicit TLS mode and SHA-256-bound custom fullchain/private-key apply input; system-trusted validation, private detached recovery, no ACME side effects for custom certificates."
-  ]
+  ],
+  "webInstaller": {
+    "repository": "https://github.com/janickiy/meet-space-android",
+    "commit": "47156614e23c403f296425ea4a4308aa1f585c4e",
+    "sourceDirectory": "installer/v1",
+    "directory": "web-v1",
+    "modified": false,
+    "files": {
+      "runner.py": {
+        "sha256": "53258ed4e08f7fd09007c9621876e5ca8a1dd354f2ee15aa60220f20779bb0c2",
+        "bytes": 145234
+      },
+      "trust-root.pem": {
+        "sha256": "9f16201125cd17dc9fb90a7579e78589c76ecbfdb1ee80df3428ee34d6b90dfc",
+        "bytes": 625
+      },
+      "release.json": {
+        "sha256": "6338d0af484c1400f028c6ce4fbba88d711cced18d0bff89933dfe747dd6930e",
+        "bytes": 13071
+      },
+      "release.sig": {
+        "sha256": "9f4cf69a6f2eabae13b9358e4d292b33b34d45e8301aba81beec867bc4086459",
+        "bytes": 384
+      },
+      "docker.asc": {
+        "sha256": "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570",
+        "bytes": 3817
+      }
+    }
+  }
 }

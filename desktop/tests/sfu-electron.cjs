@@ -105,6 +105,7 @@ const { startApp } = require("../dist/main.js");
           frames: item.framesDecoded || 0, samples: item.totalSamplesReceived || 0, codec: report.get(item.codecId)?.mimeType || ""
         }));
         return { id, state: pc.connectionState, ice: pc.iceConnectionState, route: local?.candidateType,
+          remoteRoute: pair && report.get(pair.remoteCandidateId)?.candidateType, pairState: pair?.state,
           mediaPeerId: view?.mediaPeerId, localSenders: pc.getSenders().filter(sender => sender.track).length, incoming };
       }));
     };
@@ -129,10 +130,16 @@ const { startApp } = require("../dist/main.js");
     };
     const activeTracks = (peer, kind) => peer.incoming.filter(t => t.kind === kind && t.bytes > 1000 && t.packets > 0 &&
       (kind === "audio" ? t.codec.toLowerCase() === "audio/opus" : t.codec.toLowerCase() === "video/vp8" && t.frames > 3));
+    // A Pion connection counter is a cumulative observation on the SFU side.
+    // Only the browser's selected pair shows whether this client is using TURN.
+    const expectedPair = peer => peer.pairState === "succeeded" &&
+      ["host", "srflx", "prflx", "relay"].includes(peer.remoteRoute) &&
+      (config.relay ? peer.route === "relay" :
+        ["host", "srflx", "prflx"].includes(peer.route) && peer.remoteRoute !== "relay");
     const checkMedia = (ids) => waitFor(async () => {
       const stats = await js("window.__sfu.stats(" + JSON.stringify(ids) + ")"), remoteCount = ids.length - 1;
       return stats.length === ids.length && stats.every(peer => peer.state === "connected" &&
-        (config.relay ? peer.route === "relay" : peer.route !== "relay") &&
+        expectedPair(peer) &&
         activeTracks(peer, "audio").length === remoteCount && activeTracks(peer, "video").length === remoteCount) ? stats : null;
     }, "Every current Chromium peer must receive Opus/decoded VP8 from every other peer");
     const ids = Array.from({ length: config.participants }, (_, i) => "peer" + (i + 1));
@@ -338,7 +345,7 @@ const { startApp } = require("../dist/main.js");
       if (!snapshot.active && snapshot.error)
         throw new Error("Missing local devices prevented SFU reception: " + snapshot.error);
       const { peer } = snapshot;
-      const expectedRoute = config.relay ? peer.route === "relay" : peer.route !== "relay";
+      const expectedRoute = expectedPair(peer);
       return snapshot.active && peer.state === "connected" && expectedRoute &&
         snapshot.videoWidth > 0 && snapshot.videoHeight > 0 &&
         activeTracks(peer, "video").length === 1 && activeTracks(peer, "audio").length === 1 ? snapshot : null;
@@ -351,9 +358,25 @@ const { startApp } = require("../dist/main.js");
     assert.equal(receiveOnlyEngine.tracks, 2);
     assert.equal(receiveOnlyEngine.subscriptions, 2);
     const finalEngine = await stopAndVerifyCleanup();
+    // A denied candidate on a secondary interface is not a failed selected route.
+    assert.equal(Number.isSafeInteger(finalEngine.turnPermissionDenied), true);
+    assert.ok(finalEngine.turnPermissionDenied >= 0);
+    if (config.relay) assert.ok(finalEngine.turnPermissionGranted > 0);
+    else {
+      assert.equal(finalEngine.turnPermissionGranted, 0);
+      assert.equal(finalEngine.turnPermissionDenied, 0);
+    }
     const resources = await js("({capturedTracks:window.__sfu.tracks.length,localTracksEnded:window.__sfu.tracks.every(t=>t.readyState==='ended'),createdPeers:window.__sfu.peers.length,peerConnectionsClosed:window.__sfu.peers.every(pc=>pc.connectionState==='closed'),retainedVideoElements:window.__sfu.videos.size})");
     assert.equal(resources.localTracksEnded, true); assert.equal(resources.peerConnectionsClosed, true); assert.equal(resources.retainedVideoElements, 0);
-    const result = { result: "PASS", participants: ids.length, relay: config.relay, elapsedMs: Date.now() - started,
+    const routeEvidence = {
+      selectedRelayPeers: mediaStats.filter(peer => peer.route === "relay").length,
+      selectedDirectPeers: mediaStats.filter(peer => peer.route !== "relay" && expectedPair(peer)).length,
+      activeTurnAllocations: activeEngine.turnAllocations,
+      sfuInitialConnections: { direct: activeEngine.directConnections, relay: activeEngine.relayConnections },
+    };
+    assert.equal(routeEvidence.selectedRelayPeers, config.relay ? ids.length : 0);
+    assert.equal(routeEvidence.selectedDirectPeers, config.relay ? 0 : ids.length);
+    const result = { result: "PASS", routeEvidence, participants: ids.length, relay: config.relay, elapsedMs: Date.now() - started,
       electron: process.versions.electron, platform: process.platform, arch: process.arch, session: process.env.XDG_SESSION_TYPE || "unknown",
       ...config.fixtureEvidence, mediaStats, activeEngine, leaveState, rejoinedEngine, growingStats, screenSwitchChecks, receiveWithoutDevices, receiveOnlyEngine, finalEngine, resources,
       checks: ["all n-1 remote Opus and decoded VP8 streams per current peer", "selected relay and real TURN allocations when forced", "late join", "stop/leave/fresh-client rejoin", "new mediaPeerId and all-stream counter growth after rejoin", "active screen source replacement with distinct decoded remote colors, old-track release and stop-to-baseline", "getUserMedia NotFoundError still permits real incoming video and audio without local senders", "complete PC/capture/SFU/TURN cleanup"],

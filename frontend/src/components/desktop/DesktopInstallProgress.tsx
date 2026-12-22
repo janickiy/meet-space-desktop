@@ -1,6 +1,9 @@
 import { Check, CirclePause, LoaderCircle } from "lucide-react";
 import type { SshInstallerState } from "../../platform/desktop-contracts";
-import { deriveInstallProgress } from "./ssh-install-progress";
+import {
+  deriveInstallProgress,
+  type InstallProgress,
+} from "./ssh-install-progress";
 
 const titles = {
   running: "Установка выполняется",
@@ -11,18 +14,40 @@ const titles = {
   completed: "Сервер MeetSpace готов",
 };
 
+function phaseDescription(
+  step: InstallProgress["steps"][number],
+  plan: SshInstallerState["plan"],
+) {
+  if (!plan) return step.description;
+  if (step.id === "docker") {
+    if (plan.installDockerPluginsOnly)
+      return `Добавляем недостающие плагины Docker (${plan.missingDockerPlugins.join(", ")}).`;
+    if (plan.installDocker)
+      return "Устанавливаем Docker и плагины по подтверждённому плану.";
+    return "Проверяем установленный Docker и доступ к нему.";
+  }
+  if (step.id === "https") {
+    if (plan.options.tlsMode === "custom")
+      return "Повторно проверяем ваш сертификат и настраиваем HTTPS.";
+    if (plan.nginxProxyPort !== undefined)
+      return `Настраиваем отдельный сайт в Nginx и сертификат для ${plan.publicOrigin}.`;
+    return `Проверяем домен по HTTP на порту 80 и настраиваем сертификат Let’s Encrypt для ${plan.publicOrigin}.`;
+  }
+  return step.description;
+}
+
 export function DesktopInstallProgress({
   status,
   stale,
   checkedAt,
-  imageMode = "source",
+  plan,
 }: {
   status: SshInstallerState["status"];
   stale: boolean;
   checkedAt: number | null;
-  imageMode?: "images" | "source";
+  plan: SshInstallerState["plan"];
 }) {
-  const progress = deriveInstallProgress(status, imageMode);
+  const progress = deriveInstallProgress(status, plan?.imageMode);
   const mode = stale ? "stale" : (status?.state ?? "unknown");
   const title = stale
     ? "Нет актуального состояния"
@@ -111,11 +136,13 @@ export function DesktopInstallProgress({
             {current ? (
               <>
                 <span className="desktop-ssh-current-label">
-                  {stale ? "Последний известный этап" : "Этап"}{" "}
+                  {stale || current.state === "stopped"
+                    ? "Последний известный этап"
+                    : "Этап"}{" "}
                   {progress.currentIndex! + 1} из {progress.total}
                 </span>
                 <strong>{progress.phaseTitle}</strong>
-                {!stale && active && <p>{current.description}</p>}
+                {active && <p>{phaseDescription(current, plan)}</p>}
                 {progress.detail && (
                   <p className="desktop-ssh-component-detail">
                     {progress.detail}
@@ -142,7 +169,9 @@ export function DesktopInstallProgress({
         )}
         {!completed && progress.percent !== null && (
           <p className="desktop-ssh-progress-explanation">
-            Процент — по завершённым этапам. Время каждого этапа различается.
+            {mode === "cancel_requested"
+              ? "Остановим задание после текущей команды. Данные и уже запущенные сервисы сохранятся."
+              : "Процент учитывает только подтверждённые этапы. Их длительность различается."}
           </p>
         )}
       </section>

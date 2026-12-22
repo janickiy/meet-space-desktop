@@ -78,6 +78,32 @@ export async function captureWithDeviceFallback(
   }
 }
 
+/** The meter borrows the stream and owns only its Web Audio graph. */
+export function createInputMeter(stream: MediaStream, fftSize: 256 | 512) {
+  if (typeof AudioContext === "undefined") return;
+  let context: AudioContext | undefined;
+  let source: MediaStreamAudioSourceNode | undefined;
+  let analyser: AnalyserNode | undefined;
+  const dispose = () => {
+    source?.disconnect();
+    analyser?.disconnect();
+    void context?.close().catch(() => {});
+  };
+  try {
+    context = new AudioContext();
+    source = context.createMediaStreamSource(stream);
+    analyser = context.createAnalyser();
+    analyser.fftSize = fftSize;
+    source.connect(analyser);
+    void context.resume().catch(() => {});
+    return { analyser, dispose };
+  } catch {
+    // Capture and the rest of the form still work when a meter is unavailable.
+    dispose();
+    return;
+  }
+}
+
 type AudioOutput = { setSinkId?: (sinkId: string) => Promise<void> };
 type AudioOutputInventory = readonly Pick<
   MediaDeviceInfo,

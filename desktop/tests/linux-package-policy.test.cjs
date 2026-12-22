@@ -31,6 +31,37 @@ const installed = () => [
 ];
 const desktopEntry = (image = false) => `[Desktop Entry]\nName=MeetSpace Test\nType=Application\nTerminal=false\nExec=${image ? "AppRun %U" : '/opt/meetspace-desktop-test/meetspace-test %u'}\nIcon=meetspace-test\nStartupWMClass=com.janickiy.meetspace.desktop.test\nMimeType=x-scheme-handler/meetspace;\n`;
 
+test("AppImage opt-in admin install refuses unsafe paths and retains the sandbox", { skip: process.platform === "win32" }, async () => {
+  const { execFileSync } = require("node:child_process");
+  execFileSync("python3", ["-I", "-S", path.join(__dirname, "linux-appimage-admin.py")], { stdio: "pipe" });
+  const launcher = await fs.readFile(path.join(__dirname, "../resources/linux/AppRun.sh"), "utf8");
+  assert.match(launcher, /DEB.*desktop\/README\.md/);
+  assert.doesNotMatch(launcher, /--no-sandbox|--disable-setuid-sandbox|apparmor_parser|sysctl |sudo |pkexec /);
+});
+
+test("AppRun advises on a restricted Ubuntu proc value even without a newline", { skip: process.platform === "win32" }, async (t) => {
+  const { spawnSync } = require("node:child_process");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "meetspace-apprun-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, "meetspace-test"), '#!/bin/sh\nprintf "%s\\n" "$#" "$@"\n', { mode: 0o700 });
+  const launcher = await fs.readFile(path.join(__dirname, "../resources/linux/AppRun.sh"), "utf8");
+  const probe = launcher.replace("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", '"$APPDIR/restricted"');
+  assert.notEqual(probe, launcher);
+  for (const [value, image, advice] of [
+    ["1", "/home/example/MeetSpace.AppImage", true],
+    ["1\n", "/opt/meetspace-desktop-image/MeetSpace.AppImage", false],
+    ["0", "/home/example/MeetSpace.AppImage", false],
+  ]) {
+    await fs.writeFile(path.join(dir, "restricted"), value);
+    const run = spawnSync("/bin/sh", ["-c", probe, "AppRun", "a b", "c", ""], {
+      env: { APPDIR: dir, APPIMAGE: image }, encoding: "utf8",
+    });
+    assert.equal(run.status, 0);
+    assert.equal(run.stdout, "3\na b\nc\n\n");
+    assert.equal(/DEB.*desktop\/README\.md/.test(run.stderr), advice);
+  }
+});
+
 test("Linux packaging requires native explicit architecture and supported test formats", async () => {
   const api = await import("../scripts/linux-package-policy.mjs");
   assert.deepEqual(api.validateLinuxTarget({ arch: "x64", formats: ["deb", "rpm", "AppImage"], platform: "linux", hostArch: "x64" }).formats, ["deb", "rpm", "AppImage"]);

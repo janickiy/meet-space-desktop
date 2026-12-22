@@ -58,6 +58,34 @@ test('signed metadata, exact bytes and signature gate produce ready, then fresh 
   assert.equal((await c.updates.cancel()).phase,'installing');
 });
 
+test("Windows launcher failure clears the staged installer and allows a fresh retry", async t => {
+  let shouldFail = true;
+  let launches = 0;
+  let notifications = 0;
+  const c = await setup(t, {
+    launchInstaller: async () => {
+      launches++;
+      if (shouldFail) throw new Error("Windows failed to start the fixture");
+    },
+    onInstallerLaunched: () => { notifications++; },
+  });
+  await c.updates.initialize();
+  await c.updates.check();
+  assert.equal((await c.updates.download()).phase, "ready");
+  const result = await c.updates.install();
+  assert.equal(result.phase, "error");
+  assert.equal(result.code, "update_install_failed");
+  assert.deepEqual(await fs.readdir(c.options.cacheDir), []);
+  assert.equal(notifications, 0);
+
+  shouldFail = false;
+  assert.equal((await c.updates.check()).phase, "available");
+  assert.equal((await c.updates.download()).phase, "ready");
+  assert.equal((await c.updates.install()).phase, "installing");
+  assert.equal(launches, 2);
+  assert.equal(notifications, 1);
+});
+
 test('invalid manifest, redirect, corrupt payload and unsigned installer are rejected without a launch',async t=>{
   const c=await setup(t);await c.updates.initialize();c.controls.metadataInvalid=true;
   assert.equal((await c.updates.check()).code,'update_manifest_signature_invalid');assert.equal(c.seen.filter(r=>r.url.endsWith('.exe')).length,0);

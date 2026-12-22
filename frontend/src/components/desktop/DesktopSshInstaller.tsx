@@ -3,12 +3,9 @@ import {
   ArrowLeft,
   Check,
   CircleCheck,
-  CircleHelp,
-  CircleX,
   KeyRound,
   LockKeyhole,
   ShieldCheck,
-  TriangleAlert,
   X,
 } from "lucide-react";
 import { desktopBridge } from "../../platform/desktop";
@@ -22,6 +19,10 @@ import type {
 import { Button, ErrorNotice, Loading, PasswordInput } from "../ui";
 import { installedServerConnectionMessage } from "./installed-server-connection-message";
 import { DesktopInstallProgress } from "./DesktopInstallProgress";
+import {
+  DesktopInstallNetwork,
+  DesktopPreflightChecks,
+} from "./DesktopInstallReview";
 import { installPhaseLabel } from "./ssh-install-progress";
 import "./desktop-ssh-installer.css";
 
@@ -32,20 +33,6 @@ const statusLabels: Record<string, string> = {
   needs_recovery: "Установка ждёт продолжения",
   failed: "Не удалось завершить установку",
   completed: "Сервер MeetSpace готов",
-};
-
-const checkLabels = {
-  pass: "Готово",
-  warn: "Обратите внимание",
-  blocked: "Нужно исправить",
-  unknown: "Не проверено",
-};
-
-const checkIcons = {
-  pass: CircleCheck,
-  warn: TriangleAlert,
-  blocked: CircleX,
-  unknown: CircleHelp,
 };
 
 function failureMessage(cause: unknown): string {
@@ -65,7 +52,10 @@ export function DesktopSshInstaller({
 }) {
   const [state, setState] = useState<SshInstallerState | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<
+    SshInstallerAction | "connect" | null
+  >(null);
+  const busy = operation !== null;
   const [host, setHost] = useState("");
   const [port, setPort] = useState("22");
   const [user, setUser] = useState("root");
@@ -107,7 +97,7 @@ export function DesktopSshInstaller({
   const alive = useRef(true);
   const inFlight = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
-  const progressRef = useRef<HTMLDivElement>(null);
+  const checksRef = useRef<HTMLDivElement>(null);
   // Certificate material is session-only and never part of the public plan or JSX.
   const tlsMaterial = useRef({ fullchain: "", privateKey: "" });
   const tlsReadGeneration = useRef({ fullchain: 0, privateKey: 0 });
@@ -275,7 +265,7 @@ export function DesktopSshInstaller({
   const act = async (action: SshInstallerAction, input: unknown = {}) => {
     if (inFlight.current) return;
     inFlight.current = true;
-    setBusy(true);
+    setOperation(action);
     setError("");
     try {
       const next = await desktopBridge().sshInstaller(action, input);
@@ -306,7 +296,7 @@ export function DesktopSshInstaller({
         if (action === "apply" || action === "detach" || action === "forget")
           setSmtpPassword("");
         if (action === "detach" || action === "forget") clearTlsCertificate();
-        setBusy(false);
+        setOperation(null);
       }
     }
   };
@@ -366,6 +356,27 @@ export function DesktopSshInstaller({
   const plan = showSavedEntry ? undefined : state?.plan;
   const ticket = showSavedEntry ? undefined : state?.ticket;
   const status = showSavedEntry ? undefined : state?.status;
+  const report = !ticket && !plan ? state?.preflight : undefined;
+  const needsRecheck =
+    report &&
+    (report.domain !== domain.trim().toLowerCase() ||
+      (report.tlsMode !== undefined &&
+        report.tlsMode !== tlsMode &&
+        report.checks.some(
+          (check) =>
+            (check.id === "port-tcp-443" || check.id === "port-tcp-80") &&
+            check.level !== "pass",
+        )));
+  useEffect(() => {
+    if (ticket) return;
+    if (state?.error || plan) {
+      heading.current?.focus({ preventScroll: true });
+      heading.current?.scrollIntoView({ block: "start" });
+    } else if (report) {
+      checksRef.current?.focus({ preventScroll: true });
+      checksRef.current?.scrollIntoView({ block: "start" });
+    }
+  }, [ticket, state?.error, report?.checkedAt, plan?.hash]);
   const PlanContainer = ticket ? "details" : "div";
   const staleStatus =
     !!status &&
@@ -409,23 +420,30 @@ export function DesktopSshInstaller({
         }
       : ticket
         ? {
-            kicker: "СОЗДАЁМ ПРОСТРАНСТВО",
-            title: "Установка MeetSpace",
-            description:
-              "Настраиваем ваш сервер. Здесь видны текущий этап и подтверждённый прогресс установки.",
+            kicker: "УСТАНОВКА MEETSPACE",
+            title:
+              !status || staleStatus
+                ? "Проверим состояние."
+                : status.terminal
+                  ? "Продолжим установку."
+                  : status.state === "cancel_requested"
+                    ? "Останавливаем установку."
+                    : "Создаём пространство.",
+            description: ticket.publicOrigin,
           }
         : plan
           ? {
               kicker: "ПЕРЕД УСТАНОВКОЙ",
-              title: "Всё по плану.",
-              description: "Проверьте параметры пространства и план установки.",
+              title: "Проверим план.",
+              description:
+                "Сверьте адрес, порты и изменения. Установка начнётся только после вашего подтверждения.",
             }
           : identity?.trusted
             ? {
                 kicker: "ДОСТУП ПО SSH",
-                title: "Доступ к серверу.",
+                title: "Подготовим пространство.",
                 description:
-                  "Подтвердите доступ для проверки сервера перед установкой.",
+                  "Выберите параметры установки. Сначала проверим требования и покажем план без изменений на сервере.",
               }
             : identity
               ? {
@@ -438,7 +456,7 @@ export function DesktopSshInstaller({
                   kicker: "СОБСТВЕННАЯ ИНФРАСТРУКТУРА",
                   title: "Начнём с сервера.",
                   description:
-                    "Нужен отдельный удалённый Linux VPS с публичным IP-адресом.",
+                    "Нужен сервер Ubuntu с публичным IPv4 и доступом по SSH. Другие сайты на сервере можно сохранить.",
                 };
   const HostFormContainer =
     identity && observedEndpointMatches ? "details" : "div";
@@ -687,7 +705,7 @@ export function DesktopSshInstaller({
             В приложении сохранены адрес сервера и параметры предыдущей
             установки. Её текущее состояние ещё не проверено.
           </p>
-          <strong>{savedTicket.domain}</strong>
+          <strong>{savedTicket.publicOrigin}</strong>
           <small>
             {savedTicket.user}@{savedTicket.host}:{savedTicket.port}
           </small>
@@ -724,7 +742,7 @@ export function DesktopSshInstaller({
               <h3>Начать новую установку?</h3>
               <p>
                 Из приложения будут удалены сохранённые сведения о предыдущей
-                установке. Сервер MeetSpace и его данные сохранятся; работа на
+                установке. Сервер MeetSpace и его данные сохранятся. Работа на
                 сервере продолжится.
               </p>
               <label className="desktop-ssh-checkbox">
@@ -774,7 +792,7 @@ export function DesktopSshInstaller({
         <>
           {ticket && (
             <p className="desktop-ssh-note">
-              Сохранена установка для <strong>{ticket.domain}</strong>.
+              Сохранена установка для <strong>{ticket.publicOrigin}</strong>.
               Подтвердите подключение к тому же хосту, чтобы продолжить.
             </p>
           )}
@@ -872,8 +890,11 @@ export function DesktopSshInstaller({
                 />
               </details>
               <p className="field-hint">
-                Ubuntu 22.04 / 24.04, root или sudo без пароля. Пароль и ключ
-                ещё не передаются.
+                Нужны Ubuntu 22.04 или 24.04 LTS (x64 или ARM64), root или sudo
+                без пароля. Для небольшой нагрузки достаточно 2 CPU, 4 ГБ памяти
+                и 18 ГиБ свободного места. Для параллельных встреч и записи
+                рекомендуем 4 CPU, 8 ГБ памяти и 30 ГиБ свободного места. На
+                этом шаге пароль и приватный ключ не передаются.
               </p>
               <Button type="submit" busy={busy} disabled={disabled}>
                 Проверить ключ хоста
@@ -968,6 +989,7 @@ export function DesktopSshInstaller({
                 event.preventDefault();
                 void act("preflight", {
                   domain: domain.trim(),
+                  tlsMode,
                   credentials: credentials(),
                 });
               }}
@@ -1014,11 +1036,10 @@ export function DesktopSshInstaller({
                     </div>
                   )}
                 </div>
-                {tlsMode === "letsencrypt" && (
-                  <p className="field-hint">
-                    Для сертификата HTTPS нужны доступные порты 80 и 443.
-                  </p>
-                )}
+                <p className="field-hint">
+                  Укажите в DNS одну A-запись с публичным IPv4 сервера. Для
+                  установки отключите CDN и уберите AAAA-запись этого домена.
+                </p>
               </fieldset>
               <fieldset
                 className="desktop-ssh-tls desktop-ssh-setup-group"
@@ -1065,7 +1086,23 @@ export function DesktopSshInstaller({
                     </label>
                   ))}
                 </div>
-                {tlsMode === "custom" && certificateFields}
+                {tlsMode === "custom" ? (
+                  <>
+                    <p className="field-hint">
+                      Для новой установки со своим сертификатом нужны свободные
+                      порты TCP 80 и 443. Если их использует другая служба,
+                      выберите Let’s Encrypt.
+                    </p>
+                    {certificateFields}
+                  </>
+                ) : (
+                  <p className="field-hint">
+                    Для выпуска и продления сертификата потребуется доступ к TCP
+                    80. Если порт 443 занят, мастер проверит, можно ли добавить
+                    сайт в действующий Nginx или использовать отдельный
+                    HTTPS-порт от 8443 до 8542.
+                  </p>
+                )}
               </fieldset>
               <fieldset
                 className="desktop-ssh-install-source desktop-ssh-setup-group"
@@ -1083,7 +1120,7 @@ export function DesktopSshInstaller({
                         mode: "images",
                         title: "Готовые Docker-образы",
                         description:
-                          "Загрузить и запустить готовый выпуск. Рекомендуется.",
+                          "Скачать последний доступный выпуск для вашего сервера, включая бета-версии.",
                       },
                       {
                         mode: "source",
@@ -1114,8 +1151,8 @@ export function DesktopSshInstaller({
                 </div>
                 {imageMode === "source" && (
                   <p className="field-hint">
-                    Установщик загрузит исходный код выбранного выпуска и
-                    соберёт Docker-образы на вашем сервере.
+                    Установщик зафиксирует версию исходного кода в плане и
+                    соберёт Docker-образы на сервере.
                   </p>
                 )}
               </fieldset>
@@ -1237,127 +1274,122 @@ export function DesktopSshInstaller({
               )}
               <Button
                 type="submit"
-                busy={busy}
+                busy={operation === "preflight"}
                 disabled={disabled || !credentialReady}
               >
                 Проверить готовность хоста
               </Button>
+              {operation === "preflight" && (
+                <p className="field-hint" role="status">
+                  Проверяем систему, доступные ресурсы, DNS и порты. Службы
+                  продолжат работу.
+                </p>
+              )}
             </form>
           )}
-          {state?.preflight && !ticket && (
-            <div className="desktop-ssh-preflight">
-              <div className="desktop-ssh-section-heading">
-                <h2>Проверка хоста</h2>
-                <span>
-                  Готово:{" "}
-                  {
-                    state.preflight.checks.filter(
-                      (check) => check.level === "pass",
-                    ).length
-                  }{" "}
-                  из {state.preflight.checks.length}
-                </span>
-              </div>
-              <ul className="desktop-ssh-checks">
-                {state.preflight.checks.map((check) => {
-                  const StatusIcon = checkIcons[check.level];
-                  return (
-                    <li key={check.id} data-level={check.level}>
-                      <div>
-                        <strong>{check.title}</strong>
-                        <span className="desktop-ssh-check-status">
-                          <StatusIcon size={14} aria-hidden="true" />
-                          {checkLabels[check.level]}
-                        </span>
-                      </div>
-                      <p>{check.detail}</p>
-                    </li>
-                  );
-                })}
-              </ul>
-              {!plan && (
-                <Button
-                  disabled={
-                    disabled ||
-                    !state.preflight.ready ||
-                    state.preflight.domain !== domain.trim().toLowerCase() ||
-                    !credentialReady ||
-                    !certificateReady ||
-                    (smtpEnabled &&
-                      (!smtpHost.trim() ||
-                        !smtpFrom.trim() ||
-                        !smtpUsername.trim() ||
-                        !smtpPort))
-                  }
-                  onClick={() =>
-                    void act("plan", {
-                      options: {
-                        domain: domain.trim(),
-                        acmeEmail:
-                          tlsMode === "letsencrypt" ? acmeEmail.trim() : "",
-                        tlsMode,
-                        imageMode,
-                        ...(imageMode === "images"
-                          ? { imageRelease: "latest" }
-                          : {}),
-                        ...(smtpEnabled
-                          ? {
-                              smtp: {
-                                host: smtpHost.trim(),
-                                port: Number(smtpPort),
-                                from: smtpFrom.trim(),
-                                username: smtpUsername.trim(),
-                                tlsMode: smtpTlsMode,
-                              },
-                            }
-                          : {}),
-                      },
-                      credentials: credentials(),
-                      ...(tlsMode === "custom"
-                        ? { tlsCertificate: certificateInput() }
+          {report && (
+            <div
+              className="desktop-ssh-preflight"
+              tabIndex={-1}
+              ref={checksRef}
+            >
+              {needsRecheck ? (
+                <p className="desktop-ssh-note" role="status">
+                  Параметры изменились. Повторите проверку хоста перед
+                  подготовкой плана.
+                </p>
+              ) : (
+                <DesktopPreflightChecks report={report} />
+              )}
+              <Button
+                busy={operation === "plan"}
+                disabled={
+                  disabled ||
+                  !report.ready ||
+                  needsRecheck ||
+                  !credentialReady ||
+                  !certificateReady ||
+                  (smtpEnabled &&
+                    (!smtpHost.trim() ||
+                      !smtpFrom.trim() ||
+                      !smtpUsername.trim() ||
+                      !smtpPort))
+                }
+                onClick={() =>
+                  void act("plan", {
+                    options: {
+                      domain: domain.trim(),
+                      acmeEmail:
+                        tlsMode === "letsencrypt" ? acmeEmail.trim() : "",
+                      tlsMode,
+                      imageMode,
+                      ...(imageMode === "images"
+                        ? { imageRelease: "latest" }
                         : {}),
-                    })
-                  }
-                >
-                  Подготовить план установки
-                </Button>
+                      ...(smtpEnabled
+                        ? {
+                            smtp: {
+                              host: smtpHost.trim(),
+                              port: Number(smtpPort),
+                              from: smtpFrom.trim(),
+                              username: smtpUsername.trim(),
+                              tlsMode: smtpTlsMode,
+                            },
+                          }
+                        : {}),
+                    },
+                    credentials: credentials(),
+                    ...(tlsMode === "custom"
+                      ? { tlsCertificate: certificateInput() }
+                      : {}),
+                  })
+                }
+              >
+                Подготовить план установки
+              </Button>
+              {operation === "plan" && (
+                <p className="field-hint" role="status">
+                  Сверяем адрес, занятые порты и версию MeetSpace. Это может
+                  занять несколько минут.
+                </p>
               )}
             </div>
           )}
           {ticket && (
-            <div className="desktop-ssh-progress" ref={progressRef}>
+            <div className="desktop-ssh-progress">
               <DesktopInstallProgress
                 status={status}
                 stale={staleStatus}
                 checkedAt={lastStatusAt}
-                imageMode={plan?.imageMode ?? "source"}
+                plan={plan}
               />
               {status?.state !== "completed" && (
                 <p className="field-hint desktop-ssh-background-note">
-                  Установка на сервере не зависит от открытого окна. Для
-                  проверки состояния после повторного открытия приложения
-                  понадобятся данные SSH.
+                  Закрытие мастера и обрыв SSH не останавливают задание. При
+                  следующем входе снова понадобятся данные SSH.
                 </p>
               )}
-              {status?.state !== "completed" && credentialsForm}
               {status?.errorCode && (
                 <ErrorNotice>
-                  Установщик остановился на этапе «
+                  Этап «
                   {installPhaseLabel(
                     status.phase.split(":", 1)[0],
                     plan?.imageMode,
                   )}
-                  ». Код: {status.errorCode}. Исправьте причину на хосте, затем
-                  проверьте состояние.
+                  ».{" "}
+                  {status.errorMessage ??
+                    "Проверьте состояние задания на сервере перед продолжением."}{" "}
+                  Код ошибки {status.errorCode}.
                 </ErrorNotice>
               )}
+              {status?.state !== "completed" && credentialsForm}
               {status?.state === "completed" && (
                 <div className="desktop-ssh-result-address">
                   <small>АДРЕС ВАШЕГО ПРОСТРАНСТВА</small>
-                  <strong>https://{ticket.domain}</strong>
+                  <strong>{ticket.publicOrigin}</strong>
                   <span>
                     <CircleCheck size={15} aria-hidden="true" />
-                    HTTPS · сервер готов к подключению
+                    HTTPS проверен на сервере
                   </span>
                 </div>
               )}
@@ -1369,16 +1401,16 @@ export function DesktopSshInstaller({
                     onClick={() => {
                       if (inFlight.current) return;
                       inFlight.current = true;
-                      setBusy(true);
+                      setOperation("connect");
                       setError("");
-                      void onConnect(`https://${ticket.domain}`)
+                      void onConnect(ticket.publicOrigin)
                         .catch((cause) => {
                           if (alive.current)
                             setError(installedServerConnectionMessage(cause));
                         })
                         .finally(() => {
                           inFlight.current = false;
-                          if (alive.current) setBusy(false);
+                          if (alive.current) setOperation(null);
                         });
                     }}
                   >
@@ -1430,8 +1462,9 @@ export function DesktopSshInstaller({
                         }
                       />
                       <span>
-                        Продолжить установку по сохранённому плану. Установщик
-                        проверит уже выполненные шаги.
+                        Продолжить установку по сохранённому плану с тем же
+                        адресом и портами. Установщик проверит уже выполненные
+                        шаги.
                       </span>
                     </label>
                     <Button
@@ -1452,6 +1485,13 @@ export function DesktopSshInstaller({
                 )}
               <details className="desktop-ssh-events">
                 <summary>Сведения об установке</summary>
+                {completed && (
+                  <p className="field-hint">
+                    Сервер проверил работу сервисов, HTTPS и авторизацию TURN.
+                    При подключении приложение проверит доступ из вашей сети.
+                    Для проверки видеосвязи проведите пробный звонок.
+                  </p>
+                )}
                 <dl>
                   <div>
                     <dt>Идентификатор</dt>
@@ -1489,6 +1529,7 @@ export function DesktopSshInstaller({
               ) : (
                 <h2>План установки</h2>
               )}
+              <DesktopInstallNetwork plan={plan} />
               <dl>
                 <div>
                   <dt>Почтовые уведомления</dt>
@@ -1497,10 +1538,6 @@ export function DesktopSshInstaller({
                       ? `${plan.options.smtp.from} · ${plan.options.smtp.host}:${plan.options.smtp.port} · ${plan.options.smtp.tlsMode.toUpperCase()}`
                       : "Не настроены"}
                   </dd>
-                </div>
-                <div>
-                  <dt>Сервер</dt>
-                  <dd>https://{plan.options.domain}</dd>
                 </div>
                 <div>
                   <dt>Публичный IPv4</dt>
@@ -1529,7 +1566,7 @@ export function DesktopSshInstaller({
                 <div>
                   <dt>Источник</dt>
                   <dd>
-                    janickiy/meet-space ·{" "}
+                    GitHub ·{" "}
                     {plan.sourceSelection ?? "зафиксированный исходный код"}
                   </dd>
                 </div>
@@ -1581,8 +1618,8 @@ export function DesktopSshInstaller({
                   <dt>Режим</dt>
                   <dd>
                     {plan.resourceProfile === "compact-test"
-                      ? "Компактный · от 2 CPU, 4 ГБ RAM и 18 ГБ диска"
-                      : "Стандартный · от 4 CPU, 8 ГБ RAM и 30 ГБ диска"}
+                      ? "Компактный · от 2 CPU, 4 ГБ памяти и 18 ГиБ диска"
+                      : "Стандартный · от 4 CPU, 8 ГБ памяти и 30 ГиБ диска"}
                   </dd>
                 </div>
                 <div>
@@ -1608,9 +1645,15 @@ export function DesktopSshInstaller({
               </dl>
               {!ticket && (
                 <p className="desktop-ssh-note">
-                  Установщик подготовит компоненты MeetSpace, базу данных и
-                  сертификат HTTPS. Существующие данные сохраняются. Изменения
-                  на хосте начнутся только после подтверждения.
+                  <strong>Что изменится на сервере</strong>
+                  <br />
+                  {plan.imageMode === "images"
+                    ? "Установщик проверит пакет и загрузит готовые образы в Docker."
+                    : "Установщик проверит исходный код и соберёт образы на сервере."}{" "}
+                  Затем подготовит <code>/opt/meetspace</code> и закрытые тома,
+                  сохранит локальную копию существующей базы, выполнит миграции
+                  и проверит HTTPS и TURN. Настройте внешние копии отдельно.
+                  Автоматического отката данных нет.
                 </p>
               )}
               {!ticket && (
@@ -1729,7 +1772,7 @@ export function DesktopSshInstaller({
                   </label>
                   <div className="desktop-ssh-actions">
                     <Button
-                      busy={busy}
+                      busy={operation === "apply"}
                       disabled={
                         disabled ||
                         expired ||
@@ -1757,6 +1800,7 @@ export function DesktopSshInstaller({
                     </Button>
                     <Button
                       variant="secondary"
+                      busy={operation === "plan"}
                       disabled={
                         disabled ||
                         !credentialReady ||
@@ -1775,6 +1819,18 @@ export function DesktopSshInstaller({
                       Обновить план
                     </Button>
                   </div>
+                  {operation === "plan" && (
+                    <p className="field-hint" role="status">
+                      Проверяем сервер повторно. Сверьте адрес и порты в новом
+                      плане перед подтверждением.
+                    </p>
+                  )}
+                  {operation === "apply" && (
+                    <p className="field-hint" role="status">
+                      Сверяем подтверждённый план с текущими настройками сервера
+                      и запускаем установку.
+                    </p>
+                  )}
                 </>
               )}
             </PlanContainer>

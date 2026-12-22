@@ -76,7 +76,13 @@ type SessionRecovery = (
   usedToken: string,
 ) => boolean | void | Promise<boolean | void>;
 let invalidSession: SessionRecovery = () => false;
+let sessionExpired: ((usedToken: string) => void) | undefined;
 const tokenListeners = new Set<() => void>();
+
+/** Changes on logout and account/profile replacement, not on token renewal. */
+export function getSessionGeneration() {
+  return identityVersion;
+}
 
 export function getAccessToken(): string | null {
   return accessToken;
@@ -93,15 +99,36 @@ async function recoverSession(
   usedToken: string,
   version: number,
 ): Promise<boolean> {
+  if (version !== identityVersion) return false;
   const recovered = await invalidSession(usedToken);
   return recovered === true && !!accessToken && version === identityVersion;
 }
 
-export function refreshAccessToken(): Promise<boolean> {
-  return accessToken
-    ? recoverSession(accessToken, identityVersion)
-    : Promise.resolve(false);
+// Main owns desktop recovery. A terminal 401 must not start another refresh
+// or replay an operation that may already have reached the server.
+async function retryUnauthorized(
+  response: Response,
+  usedToken: string,
+  version: number,
+  method = "GET",
+): Promise<boolean> {
+  if (version !== identityVersion) return false;
+  if (isDesktopBuild) {
+    const recovery = response.headers.get("x-meetspace-auth-recovery");
+    if (recovery === "expired") {
+      if (usedToken === accessToken) sessionExpired?.(usedToken);
+      return false;
+    }
+    if (recovery === "attempted") return false;
+  }
+  // Old brokers may return no recovery information. Refresh the session for
+  // future actions but never automatically repeat a desktop write.
+  return (
+    (await recoverSession(usedToken, version)) &&
+    (!isDesktopBuild || method === "GET")
+  );
 }
+
 /**
  * configureAuth сохраняет текущий токен и обработчик ответа 401; обработчик получает именно токен, использованный неудачным запросом.
  *
@@ -114,11 +141,15 @@ export function refreshAccessToken(): Promise<boolean> {
 export function configureAuth(
   token: string | null,
   onInvalid?: SessionRecovery,
+  onExpired?: (usedToken: string) => void,
 ) {
   if (token === null) identityVersion++;
   const changed = accessToken !== token;
   accessToken = token;
-  if (onInvalid) invalidSession = onInvalid;
+  if (onInvalid) {
+    invalidSession = onInvalid;
+    sessionExpired = onExpired;
+  }
   if (changed) tokenListeners.forEach((listener) => listener());
 }
 /**
@@ -278,17 +309,12 @@ async function request<T>(
         signal: options.signal,
         credentials: options.sessionCookie ? "same-origin" : "omit",
       });
-  if (response.status === 204) return undefined as T;
-  const data: unknown = await response.json().catch(
-    /**
-     * Обработчик catch выполняет переданный шаг вызова catch в типизированных HTTP-запросах.
-     *
-     *
-     * @returns вычисленное значение: null.
-     */ () => null,
-  );
-  if (usedToken && version !== identityVersion)
+  const data: unknown =
+    response.status === 204 ? null : await response.json().catch(() => null);
+  // Public cookie operations (e.g. listing accounts) also belong to one session.
+  if (version !== identityVersion)
     throw new ApiError(409, "Аккаунт изменился. Повторите действие.");
+  if (response.status === 204) return undefined as T;
   if (!response.ok) {
     if (
       response.status === 401 &&
@@ -296,7 +322,11 @@ async function request<T>(
       retry &&
       options.recover !== false
     ) {
-      if (await recoverSession(usedToken, version)) {
+      if (
+        await retryUnauthorized(response, usedToken, version, options.method)
+      ) {
+        if (version !== identityVersion)
+          throw new DOMException("Account changed", "AbortError");
         options.signal?.throwIfAborted();
         return request<T>(path, options, false);
       }
@@ -361,8 +391,10 @@ async function binaryRequest(
       response.status === 401 &&
       usedToken &&
       retry &&
-      (await recoverSession(usedToken, version))
+      (await retryUnauthorized(response, usedToken, version, options.method))
     ) {
+      if (version !== identityVersion)
+        throw new DOMException("Account changed", "AbortError");
       options.signal?.throwIfAborted();
       return binaryRequest(path, options, false);
     }
@@ -631,7 +663,11 @@ export const api = {
    * @returns Promise с проверенным ответом API; сетевые ошибки и отказ сервера отклоняют Promise.
    */
   iceConfig: (signal?: AbortSignal) =>
-    request<{ iceServers: RTCIceServer[] }>("/webrtc/config", { signal }),
+    request<{
+      iceServers: RTCIceServer[];
+      iceTransportPolicy?: RTCIceTransportPolicy;
+      expiresAt?: number;
+    }>("/webrtc/config", { signal }),
   /**
    * register отправляет данные регистрации с нормализацией необязательного отображаемого имени.
    *
@@ -1513,14 +1549,15 @@ export const api = {
             signal,
           });
     let response = await open();
-    if (
-      response.status === 401 &&
-      usedToken &&
-      (await recoverSession(usedToken, version))
-    ) {
+    if (response.status === 401 && usedToken) {
       await response.body?.cancel();
       signal.throwIfAborted();
-      response = await open();
+      if (await retryUnauthorized(response, usedToken, version)) {
+        signal.throwIfAborted();
+        if (version !== identityVersion)
+          throw new DOMException("Account changed", "AbortError");
+        response = await open();
+      }
     }
     if (version !== identityVersion) {
       await response.body?.cancel();
@@ -1535,12 +1572,39 @@ export const api = {
     }
     if (
       !response.body ||
-      !response.headers.get("Content-Type")?.startsWith("text/event-stream")
-    )
+      response.headers
+        .get("Content-Type")
+        ?.split(";", 1)[0]
+        .trim()
+        .toLowerCase() !== "text/event-stream"
+    ) {
+      await response.body?.cancel();
       throw new ApiError(502, "Некорректный поток уведомлений.");
+    }
     return response;
   },
 };
+function uploadTarget(url: string): URL | undefined {
+  if (typeof url !== "string") return;
+  const origin = serviceOrigin();
+  try {
+    const target = new URL(url, origin);
+    if (
+      target.origin === origin &&
+      !target.username &&
+      !target.password &&
+      !target.search &&
+      !target.hash &&
+      /^\/api\/v1\/(conferences|conversations)\/[^/]+\/attachments\/[^/]+\/content$/.test(
+        target.pathname,
+      )
+    )
+      return target;
+  } catch {
+    // An invalid server address is handled like an unexpected upload path.
+  }
+}
+
 /**
  * uploadAttachment передаёт байты файла через XMLHttpRequest с авторизацией, отслеживает прогресс и поддерживает отмену загрузки.
  *
@@ -1566,15 +1630,8 @@ export function uploadAttachment(
   signal: AbortSignal,
   retry = true,
 ): Promise<void> {
-  const target = new URL(url, serviceOrigin());
-  if (
-    target.origin !== serviceOrigin() ||
-    !/^\/api\/v1\/(conferences|conversations)\/[^/]+\/attachments\/[^/]+\/content$/.test(
-      target.pathname,
-    ) ||
-    target.search ||
-    target.hash
-  )
+  const target = uploadTarget(url);
+  if (!target)
     return Promise.reject(new ApiError(502, "Некорректный адрес загрузки."));
   if (isDesktopBuild) {
     if (file.size > 10 * 1024 * 1024)
@@ -1597,15 +1654,8 @@ export function uploadAttachment(
     ).then(async (response) => {
       if (version !== identityVersion)
         throw new DOMException("Account changed", "AbortError");
-      if (
-        response.status === 401 &&
-        usedToken &&
-        retry &&
-        (await recoverSession(usedToken, version))
-      ) {
-        signal.throwIfAborted();
-        return uploadAttachment(url, file, onProgress, signal, false);
-      }
+      if (response.status === 401 && usedToken && retry)
+        await retryUnauthorized(response, usedToken, version, "PUT");
       if (!response.ok)
         throw new ApiError(
           response.status,
@@ -1722,6 +1772,8 @@ export const statusLabels: Record<ConferenceStatus, string> = {
 // Both scopes use the same contracts and authenticated request/retry layer.
 export function createChatAPI(namespace: "conferences" | "conversations") {
   const base = (id: string) => `/${namespace}/${encodeURIComponent(id)}`;
+  const content = (id: string, attachmentId: string) =>
+    `${base(id)}/attachments/${encodeURIComponent(attachmentId)}/content`;
   const history = (id: string) =>
     namespace === "conversations" ? base(id) : `${base(id)}/chat`;
   return {
@@ -1780,7 +1832,7 @@ export function createChatAPI(namespace: "conferences" | "conversations") {
           body: { messageId },
         },
       ),
-    initAttachment: (
+    initAttachment: async (
       id: string,
       body: {
         clientRequestId: string;
@@ -1788,16 +1840,30 @@ export function createChatAPI(namespace: "conferences" | "conversations") {
         mimeType: string;
         size: number;
       },
-    ) =>
-      request<Item<ChatAttachment> & { uploadUrl: string }>(
-        `${base(id)}/attachments/init`,
-        { method: "POST", body },
-      ),
-    finalizeAttachment: (id: string, attachmentId: string) =>
-      request<Item<ChatAttachment>>(
+    ) => {
+      const result = await request<
+        Item<ChatAttachment> & { uploadUrl: string }
+      >(`${base(id)}/attachments/init`, { method: "POST", body });
+      if (typeof result.item?.id !== "string" || !result.item.id)
+        throw new ApiError(502, "Сервер вернул некорректное вложение.");
+      // Only a pending upload needs a URL. An idempotent retry may already be ready.
+      if (
+        result.item.status === "pending" &&
+        uploadTarget(result.uploadUrl)?.pathname !==
+          `/api/v1${content(id, result.item.id)}`
+      )
+        throw new ApiError(502, "Некорректный адрес загрузки.");
+      return result;
+    },
+    finalizeAttachment: async (id: string, attachmentId: string) => {
+      const result = await request<Item<ChatAttachment>>(
         `${base(id)}/attachments/${encodeURIComponent(attachmentId)}/finalize`,
         { method: "POST", body: {} },
-      ),
+      );
+      if (result.item?.id !== attachmentId)
+        throw new ApiError(502, "Сервер вернул некорректное вложение.");
+      return result;
+    },
     attachmentDownload: (id: string, attachmentId: string) =>
       request<{ url: string; expiresAt: string; authenticated?: boolean }>(
         `${base(id)}/attachments/${encodeURIComponent(attachmentId)}/download`,
@@ -1806,12 +1872,7 @@ export function createChatAPI(namespace: "conferences" | "conversations") {
       id: string,
       attachmentId: string,
       signal?: AbortSignal,
-    ) =>
-      privateBlob(
-        `${base(id)}/attachments/${encodeURIComponent(attachmentId)}/content`,
-        signal,
-        10 * 1024 * 1024,
-      ),
+    ) => privateBlob(content(id, attachmentId), signal, 10 * 1024 * 1024),
   };
 }
 export type ChatTransport = ReturnType<typeof createChatAPI>;

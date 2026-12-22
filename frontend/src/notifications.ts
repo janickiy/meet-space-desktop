@@ -1,3 +1,8 @@
+import {
+  useCurrentSessionCheck,
+  reconnectBackoff,
+  refreshRealtimeQuery,
+} from "./realtimeRecovery";
 import { useEffect } from "react";
 import { useLocation } from "react-router";
 import { isDesktopBuild } from "./platform/build";
@@ -104,12 +109,14 @@ export function takeNotificationFrames(buffer: string): {
  */
 export function useNotificationStream(userId?: string) {
   const client = useQueryClient();
+  const currentSession = useCurrentSessionCheck();
   const location = useLocation();
   useEffect(() => {
     if (!isDesktopBuild) return;
     const token = userId ? getAccessToken() : null;
     const route = location.pathname + location.search;
     const update = () => {
+      if (!currentSession()) return;
       void desktopBridge()
         .setNotificationContext({
           token,
@@ -121,7 +128,7 @@ export function useNotificationStream(userId?: string) {
     };
     update();
     return userId ? subscribeDevicePreferences(userId, update) : undefined;
-  }, [userId, location.pathname, location.search]);
+  }, [userId, location.pathname, location.search, currentSession]);
   useEffect(
     /**
      * Обработчик useEffect связывает внешние ресурсы с временем жизни React-компонента и возвращает необходимую очистку.
@@ -132,7 +139,7 @@ export function useNotificationStream(userId?: string) {
       if (!userId) return;
       const controller = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
-      let retry = 0;
+      const backoff = reconnectBackoff();
       const seen = new Set<string>();
       const mountedAt = Date.now();
       const sound = createNotificationSound(userId);
@@ -143,20 +150,23 @@ export function useNotificationStream(userId?: string) {
        * @returns Promise, который после завершения операции возвращает: значение не возвращается; функция выполняет описанные действия и обновляет нужное состояние.
        */
       const connect = async () => {
+        if (controller.signal.aborted || !currentSession()) return;
         try {
           const response = await api.notificationEvents(controller.signal);
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || !currentSession()) {
+            await response.body?.cancel();
+            return;
+          }
           const reader = response.body!.getReader();
           const decoder = new TextDecoder();
           let pending = "";
-          retry = 0;
-          void client.invalidateQueries({
-            queryKey: ["notifications", userId],
-          });
+          backoff.opened();
+          refreshRealtimeQuery(client, ["notifications", userId]);
           try {
             while (!controller.signal.aborted) {
               const next = await reader.read();
-              if (next.done) break;
+              if (controller.signal.aborted || !currentSession() || next.done)
+                break;
               pending += decoder.decode(next.value, { stream: true });
               if (pending.length > 131072)
                 throw new Error("notification_frame_too_large");
@@ -167,9 +177,7 @@ export function useNotificationStream(userId?: string) {
                 if (seen.has(eventKey)) continue;
                 seen.add(eventKey);
                 if (seen.size > 256) seen.delete(seen.values().next().value!);
-                void client.invalidateQueries({
-                  queryKey: ["notifications", userId],
-                });
+                refreshRealtimeQuery(client, ["notifications", userId]);
                 const notice = event.data.notification;
                 if (
                   !isDesktopBuild &&
@@ -180,30 +188,20 @@ export function useNotificationStream(userId?: string) {
                   sound.notify(event.id);
                 }
                 if (typeof notice?.payload?.conversationId === "string") {
-                  void client.invalidateQueries({
-                    queryKey: ["personal-list", userId],
-                  });
-                  void client.invalidateQueries({
-                    queryKey: ["personal-summary", userId],
-                  });
-                  void client.invalidateQueries({
-                    queryKey: [
-                      "personal-chat",
-                      notice.payload.conversationId,
-                      userId,
-                    ],
-                  });
+                  refreshRealtimeQuery(client, ["personal-list", userId]);
+                  refreshRealtimeQuery(client, ["personal-summary", userId]);
+                  refreshRealtimeQuery(client, [
+                    "personal-chat",
+                    notice.payload.conversationId,
+                    userId,
+                  ]);
                 }
                 const conferenceId =
                   event.data.notification?.payload?.conferenceId;
                 if (typeof conferenceId === "string") {
                   if (notice?.type === "chat.message") {
-                    void client.invalidateQueries({
-                      queryKey: ["chat", conferenceId],
-                    });
-                    void client.invalidateQueries({
-                      queryKey: ["chat-read", conferenceId],
-                    });
+                    refreshRealtimeQuery(client, ["chat", conferenceId]);
+                    refreshRealtimeQuery(client, ["chat-read", conferenceId]);
                     continue;
                   }
                   void client.invalidateQueries({
@@ -244,7 +242,7 @@ export function useNotificationStream(userId?: string) {
         } catch {
           /* Опрос списка остаётся доступным во время переподключения потока. */
         }
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted && currentSession())
           timer = setTimeout(
             /**
              * Обработчик setTimeout выполняет отложенную либо периодическую часть операции.
@@ -253,7 +251,7 @@ export function useNotificationStream(userId?: string) {
              * @returns следующее состояние, рассчитанное из предыдущего значения.
              */
             () => void connect(),
-            Math.min(30000, 1000 * 2 ** Math.min(retry++, 5)),
+            backoff.delay(),
           );
       };
       void connect();
@@ -269,6 +267,6 @@ export function useNotificationStream(userId?: string) {
         clearTimeout(timer);
       };
     },
-    [userId, client],
+    [userId, client, currentSession],
   );
 }

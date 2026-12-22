@@ -11,7 +11,14 @@ export type InstallTlsMode = "letsencrypt" | "custom";
 export interface SmtpOptions { host: string; port: number; from: string; username: string; tlsMode: "starttls" | "tls" }
 export interface InstallOptions { domain: string; publicIpv4: string; acmeEmail?: string; smtp?: SmtpOptions; imageMode?: InstallImageMode; imageRelease?: string; tlsMode?: InstallTlsMode; certificateSha256?: string }
 export interface InstallEndpoint { host: string; port: number; user: string }
-export interface InstallPlan {
+interface WebIngress {
+  httpsPort: number;
+  nginxProxyPort?: number;
+  httpMode?: "direct" | "nginx" | "external";
+  owner443?: string;
+}
+export interface InstallPlan extends WebIngress {
+  publicOrigin: string;
   json: string; hash: string; version: string; commit: string; options: InstallOptions;
   architecture: "amd64" | "arm64"; installDocker: boolean; expiresAt: number;
   existingJobId?: string; existingPlanHash?: string; sourceSelection?: string; sourceSha256: string;
@@ -25,7 +32,7 @@ export interface InstallTicket {
 export interface InstallEvent { sequence: number; phase: string; state: InstallState; errorCode?: string }
 export interface InstallStatus {
   jobId: string; state: InstallState; phase: string; completedPhases: string[];
-  events: InstallEvent[]; errorCode?: string; terminal: boolean;
+  events: InstallEvent[]; errorCode?: string; errorMessage?: string; terminal: boolean;
 }
 export interface PlanValidation { expectedOptions?: InstallOptions; now?: number; allowExpired?: boolean }
 
@@ -35,6 +42,8 @@ export const INSTALLER_COMMAND = 'if [ "$(id -u)" = 0 ]; then exec /usr/bin/pyth
 export const installPhases = ["docker", "source", "images", "configuration", "dependencies", "backup", "migrations", "https", "services", "readiness"] as const;
 export const installerBundleNames = ["runner.py", "trust-root.pem", "release.json", "release.sig", "docker.asc"] as const;
 export const INSTALLER_TRUST_ROOT_SHA256 = "9f16201125cd17dc9fb90a7579e78589c76ecbfdb1ee80df3428ee34d6b90dfc";
+export const WEB_INSTALLER_RELEASE_SHA256 = "6338d0af484c1400f028c6ce4fbba88d711cced18d0bff89933dfe747dd6930e";
+const WEB_PREBUILT_REPOSITORY = "janickiy/meetspace_docker_built";
 // Recovery is limited to this exact previously shipped, still signed recipe.
 // Never derive a resource path from a server response or a saved ticket.
 export const LEGACY_INSTALLER_RELEASE_SHA256 = "f385643e8019e89cf38bea29c15477cde6baddbe74bcab0f94a18d696e5b637a";
@@ -143,6 +152,32 @@ export function jsonObject(raw: string | Buffer): JsonObject {
   } catch { throw new InstallFailure("INVALID_RESPONSE"); }
 }
 
+// Validate the full routing decision, including the port list the runner will
+// apply. The UI derives its URL from these values, never from a remote URL.
+function webIngress(plan: JsonObject): WebIngress {
+  let web: WebIngress = { httpsPort: 443 };
+  if (plan.ingress !== undefined) {
+    const ingress = object(plan.ingress);
+    if (ingress.mode === "nginx") {
+      requireValue(sameKeys(ingress, ["mode", "loopbackPort"]));
+      const port = integer(ingress.loopbackPort);
+      requireValue(port >= 19080 && port <= 19179);
+      web.nginxProxyPort = port;
+    } else {
+      requireValue(ingress.mode === "separate" && sameKeys(ingress, ["mode", "httpMode", "httpsPort", "owner443"]));
+      const httpsPort = integer(ingress.httpsPort), httpMode = ingress.httpMode, owner443 = string(ingress.owner443);
+      requireValue(httpMode === "direct" || httpMode === "nginx" || httpMode === "external");
+      requireValue((httpsPort === 443 && httpMode === "external" && !owner443) || (httpsPort >= 8443 && httpsPort <= 8542));
+      const names = owner443 ? owner443.split(",") : [];
+      requireValue(names.length <= 4 && names.every(name => /^(?:docker:)?[A-Za-z0-9][A-Za-z0-9_.+-]{0,62}$/.test(name)));
+      web = { httpsPort, httpMode, owner443 };
+    }
+  }
+  const ports = { tcp: [80, web.httpsPort, 3478, 5349, 50010], udp: ["3478", "50010", "49160-49259"] };
+  requireValue(canonicalJson(plan.ports) === canonicalJson(ports));
+  return web;
+}
+
 export class InstallerBundle {
   readonly manifest: JsonObject;
   private readonly files: Record<string, Buffer>;
@@ -158,7 +193,12 @@ export class InstallerBundle {
       this.manifest = jsonObject(files["release.json"]);
       requireValue(this.manifest.schema === 1 && this.manifest.installerVersion === "1.0.0" && this.manifest.profile === "source-v1");
       requireValue(this.manifest.runnerSha256 === sha256(files["runner.py"]) && this.manifest.dockerKeySha256 === sha256(files["docker.asc"]));
-      requireValue(this.manifest.sourcePolicy === undefined || this.manifest.sourcePolicy === "github-latest-stable-v1");
+      if (sha256(files["release.json"]) === WEB_INSTALLER_RELEASE_SHA256) {
+        requireValue(this.manifest.sourcePolicy === "github-default-branch-v1" && this.manifest.prebuiltRepository === WEB_PREBUILT_REPOSITORY);
+      } else {
+        requireValue(this.manifest.sourcePolicy === undefined || this.manifest.sourcePolicy === "github-latest-stable-v1");
+        requireValue(this.manifest.prebuiltRepository === undefined);
+      }
       requireValue(this.manifest.prebuiltPolicy === undefined || this.manifest.prebuiltPolicy === "github-prebuilt-v1");
       requireValue(this.manifest.tlsPolicy === undefined || this.manifest.tlsPolicy === "certificate-choice-v1");
       this.files = Object.fromEntries(installerBundleNames.map(name => [name, Buffer.from(files[name])]));
@@ -178,11 +218,19 @@ export class InstallerBundle {
     } catch { throw new InstallFailure("RELEASE_INVALID"); }
   }
 
+  static web(directory: string): InstallerBundle {
+    const bundle = InstallerBundle.fromDirectory(join(directory, "..", "web-v1"));
+    if (sha256(canonicalJson(bundle.manifest)) !== WEB_INSTALLER_RELEASE_SHA256) throw new InstallFailure("RELEASE_INVALID");
+    return bundle;
+  }
+
   static forSavedPlan(directory: string, plan: JsonObject): InstallerBundle {
     const current = InstallerBundle.fromDirectory(directory);
     const recipeHash = plan.sourceLock === undefined ? plan.releaseSha256 : plan.recipeSha256;
     let selected = current;
-    if (recipeHash !== sha256(canonicalJson(current.manifest))) {
+    if (recipeHash === WEB_INSTALLER_RELEASE_SHA256) {
+      selected = InstallerBundle.web(directory);
+    } else if (recipeHash !== sha256(canonicalJson(current.manifest))) {
       if (typeof recipeHash !== "string" || !RECOVERY_INSTALLER_RELEASE_SHA256S.includes(recipeHash)) throw new InstallFailure("PLAN_INVALID");
       selected = InstallerBundle.legacyRecovery(directory, recipeHash);
     }
@@ -228,7 +276,14 @@ export class InstallerBundle {
       requireValue(value.root === "/opt/meetspace" && value.project === "meetspace");
       const optionsObject = object(value.options);
       const optionKeys = ["domain", "publicIpv4", ...(optionsObject.acmeEmail === undefined ? [] : ["acmeEmail"]), ...(optionsObject.smtp === undefined ? [] : ["smtp"]), ...(optionsObject.imageMode === undefined ? [] : ["imageMode"]), ...(optionsObject.imageRelease === undefined ? [] : ["imageRelease"]), ...(optionsObject.tlsMode === undefined ? [] : ["tlsMode"]), ...(optionsObject.certificateSha256 === undefined ? [] : ["certificateSha256"])];
+      const webRecipe = this.manifest.sourcePolicy === "github-default-branch-v1";
+      if (webRecipe) {
+        optionKeys.push("allowSharedNginx", "allowAlternateHttps");
+        requireValue(optionsObject.allowSharedNginx === true && optionsObject.allowAlternateHttps === true);
+        requireValue(value.sourceLock !== undefined);
+      } else requireValue(value.ingress === undefined);
       requireValue(sameKeys(optionsObject, optionKeys));
+      const web = webRecipe ? webIngress(value) : { httpsPort: 443 };
       const options: InstallOptions = { domain: string(optionsObject.domain), publicIpv4: string(optionsObject.publicIpv4), acmeEmail: optionalString(optionsObject.acmeEmail) ?? "" };
       const tlsMode = optionsObject.tlsMode === undefined ? "letsencrypt" : optionsObject.tlsMode;
       requireValue(tlsMode === "letsencrypt" || tlsMode === "custom");
@@ -283,10 +338,12 @@ export class InstallerBundle {
       if (!dockerActions.length) dockerActions.push("reuse-docker");
       if (imageMode === "images") requireValue(!buildx);
       const actions = [...dockerActions, ...ACTIONS.map(action => imageMode === "images" && action === "build-and-pin-images" ? "download-verify-load-images" : tlsMode === "custom" && action === "acme-https-wss" ? "custom-https-wss" : action)];
+      if (web.nginxProxyPort || web.httpMode === "nginx") actions.splice(actions.indexOf("acme-https-wss"), 0, "add-nginx-virtual-host-and-reload");
       requireValue(canonicalJson(value.actions) === canonicalJson(actions));
       const lock = value.sourceLock === undefined ? undefined : object(value.sourceLock);
       return {
         json: canonicalJson(value), hash, version: string(value.releaseVersion), commit: string(value.commit), options,
+        ...web, publicOrigin: "https://" + options.domain + (web.httpsPort === 443 ? "" : ":" + web.httpsPort),
         architecture: arch as "amd64" | "arm64", installDocker: !installed || missingDockerPlugins.length > 0,
         expiresAt, existingJobId, existingPlanHash, sourceSelection: lock ? `${string(lock.channel)}: ${string(lock.ref)}` : undefined,
         sourceSha256: string(release.sourceSha256), resourceProfile: resourceProfile as InstallPlan["resourceProfile"],
@@ -302,7 +359,9 @@ export class InstallerBundle {
   private effectiveManifest(plan: JsonObject): JsonObject {
     if (plan.sourceLock === undefined) return this.manifest;
     const lock = object(plan.sourceLock);
-    requireValue(lock.channel === "prebuilt" ? this.manifest.prebuiltPolicy === "github-prebuilt-v1" : this.manifest.sourcePolicy === "github-latest-stable-v1");
+    const defaultBranch = this.manifest.sourcePolicy === "github-default-branch-v1";
+    requireValue(lock.channel === "prebuilt" ? this.manifest.prebuiltPolicy === "github-prebuilt-v1"
+      : defaultBranch ? lock.channel === "default-branch" : this.manifest.sourcePolicy === "github-latest-stable-v1");
     requireValue(plan.recipeSha256 === sha256(canonicalJson(this.manifest)));
     requireValue(sameKeys(lock, ["repository", "channel", "ref", "version", "commit", "builtAt", "sourceUrl", "sourceSha256", "sourceFiles"]));
     requireValue(lock.repository === "janickiy/meet-space");
@@ -312,7 +371,8 @@ export class InstallerBundle {
     requireValue(version.length <= 64 && /^v?[0-9]+\.[0-9]+\.[0-9]+(?:[+-][A-Za-z0-9.-]+)?$/.test(version));
     requireValue(/^[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}$/.test(ref));
     requireValue(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/.test(string(lock.builtAt)));
-    requireValue((["release", "prebuilt"].includes(string(lock.channel)) && version === ref) || (lock.channel === "default-branch" && version === `0.0.0-source.${commit.slice(0, 12)}`));
+    const baseVersion = defaultBranch ? string(this.manifest.version).split("-source.")[0].replace(/^v/, "") : "0.0.0";
+    requireValue((["release", "prebuilt"].includes(string(lock.channel)) && version === ref) || (lock.channel === "default-branch" && version === `${baseVersion}-source.${commit.slice(0, 12)}`));
     const hashes = object(lock.sourceFiles);
     requireValue(sameKeys(hashes, Object.keys(object(this.manifest.sourceFiles))) && Object.values(hashes).every(hash => typeof hash === "string" && HASH.test(hash)));
     const effective: JsonObject = { ...this.manifest, backendTag: ["release", "prebuilt"].includes(string(lock.channel)) ? ref : null };
@@ -329,11 +389,13 @@ export class InstallerBundle {
     requireValue(sameKeys(lock, ["repository", "version", "commit", "platform", "url", "sha256", "sizeBytes", "indexSha256"]));
     requireValue(source.channel === "prebuilt");
     const version = string(release.version);
-    requireValue(version !== "latest" && validImageRelease(version));
+    const repository = this.manifest.prebuiltRepository === WEB_PREBUILT_REPOSITORY ? WEB_PREBUILT_REPOSITORY : "janickiy/meet-space";
+    requireValue(version !== "latest" && (repository === WEB_PREBUILT_REPOSITORY
+      ? /^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(version) : validImageRelease(version)));
     requireValue(options.imageRelease === undefined || options.imageRelease === "latest" || options.imageRelease === version);
-    requireValue(lock.repository === "janickiy/meet-space" && lock.version === version && lock.commit === release.commit);
+    requireValue(lock.repository === repository && lock.version === version && lock.commit === release.commit);
     requireValue(lock.platform === `linux/${arch}`);
-    requireValue(lock.url === `https://github.com/janickiy/meet-space/releases/download/${version}/meetspace-${version}-linux-${arch}.tar.gz`);
+    requireValue(lock.url === `https://github.com/${repository}/releases/download/${version}/meetspace-${version}-linux-${arch}.tar.gz`);
     requireValue(HASH.test(string(lock.sha256)) && HASH.test(string(lock.indexSha256)));
     const bytes = integer(lock.sizeBytes); requireValue(bytes > 0 && bytes <= 2 * 1024 ** 3);
     return lock;

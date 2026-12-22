@@ -26,6 +26,21 @@ function fixture(options = {}) {
   };
 }
 
+test("non-document URLs cannot request media or retain a pending screen selection", async () => {
+  const f = fixture();
+  const resource = origin + "/assets/fixture.js";
+  const details = { isMainFrame: true, requestingUrl: resource, mediaTypes: ["audio"] };
+  assert.equal(f.controller.request(f.contents, "media", details), false);
+  assert.equal(f.controller.check(f.contents, "media", origin, details), false);
+  await f.display();
+  const choice = f.choice();
+  f.frame.url = resource;
+  assert.equal(f.controller.request(f.contents, "media", { ...details, requestingUrl: origin + "/" }), false);
+  await assert.rejects(f.controller.select(choice), /stale_request/);
+  f.controller.cancel();
+  assert.deepEqual(f.grants, [null]);
+});
+
 test("camera/microphone permissions require the owned trusted main document", () => {
   const f = fixture();
   const details = { isMainFrame: true, requestingUrl: `${origin}/`, securityOrigin: origin, mediaTypes: ["audio", "video"], mediaType: "video" };

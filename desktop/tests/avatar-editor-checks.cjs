@@ -94,7 +94,8 @@ module.exports = async function avatarEditorChecks({execute,until,visible,click,
   await open('.chat-group-photo');await loaded();await close();assert.equal(groupUploads(),1);
   assert.equal(await execute("!!document.querySelector('.group-info-modal')"),true,'Group page remains after editor cancel');
   await click('button[aria-label="Настройки группы"]');await click('.group-avatar-editor .avatar-remove-link');await visible('Удалить фото?');
-  await click('.avatar-delete-actions .button-danger');await until(()=>execute("!document.querySelector('.group-avatar-editor img')"),'Group deletion refreshes card');
+  await click('.avatar-delete-actions .button-danger');await visible('Фото удалено.');
+  await until(()=>execute("!document.querySelector('.group-avatar-editor img')"),'Group deletion refreshes card');
   assert.equal(fixture.product.controls.groupAvatar,null);
   assert.equal(await execute("document.querySelector('.group-info-modal').contains(document.activeElement)"),true,'Focus returns to the group page');
   await click('.group-info-modal button[aria-label="Назад к информации о группе"]');await click('.group-info-modal button[aria-label="Назад к переписке"]');await route('/app/settings');await visible('Добавить фото');

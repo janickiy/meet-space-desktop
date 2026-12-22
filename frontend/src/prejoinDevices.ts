@@ -20,16 +20,67 @@ export interface DevicePreferences {
 
 // A single explicit Connect click may start media after admission. This intent
 // lives only in this tab and is consumed once; reconnect never enables devices.
-const mediaEntries = new Map<string, number>();
+type CaptureSelection = Pick<
+  DevicePreferences,
+  "cameraEnabled" | "microphoneEnabled"
+>;
+const mediaEntries = new Map<
+  string,
+  { requestedAt: number; userId: string; selected: CaptureSelection }
+>();
+const entryLifetime = 60 * 60 * 1000;
+
+export function discardMediaEntry(conferenceId: string) {
+  mediaEntries.delete(scope(conferenceId));
+}
+export function clearMediaEntries() {
+  mediaEntries.clear();
+}
+
+/** A guest-to-account transition may already have queued the new user's entry. */
+export function retainMediaEntriesFor(userId: string | undefined) {
+  for (const [room, entry] of mediaEntries) {
+    if (!userId || entry.userId !== userId) mediaEntries.delete(room);
+  }
+}
 const scope = (value: string) =>
   isDesktopBuild ? `${desktopServerID() ?? "unselected"}:${value}` : value;
-export function queueMediaEntry(conferenceId: string) {
-  mediaEntries.set(scope(conferenceId), Date.now());
+export function queueMediaEntry(
+  conferenceId: string,
+  userId: string,
+  selected: CaptureSelection,
+) {
+  const now = Date.now();
+  for (const [room, entry] of mediaEntries) {
+    if (now - entry.requestedAt >= entryLifetime) mediaEntries.delete(room);
+  }
+  mediaEntries.set(scope(conferenceId), {
+    userId,
+    requestedAt: now,
+    selected: {
+      cameraEnabled: selected.cameraEnabled,
+      microphoneEnabled: selected.microphoneEnabled,
+    },
+  });
 }
-export function consumeMediaEntry(conferenceId: string): boolean {
-  const requestedAt = mediaEntries.get(scope(conferenceId));
-  mediaEntries.delete(scope(conferenceId));
-  return requestedAt !== undefined && Date.now() - requestedAt < 60 * 60 * 1000;
+
+/** Later preferences may narrow the one-time grant, never expand it. */
+export function consumeMediaEntry(
+  conferenceId: string,
+  userId: string,
+  current: CaptureSelection,
+): CaptureSelection | undefined {
+  const room = scope(conferenceId);
+  const entry = mediaEntries.get(room);
+  mediaEntries.delete(room);
+  if (!entry || entry.userId !== userId) return;
+  const age = Date.now() - entry.requestedAt;
+  if (age < 0 || age >= entryLifetime) return;
+  return {
+    microphoneEnabled:
+      entry.selected.microphoneEnabled && current.microphoneEnabled,
+    cameraEnabled: entry.selected.cameraEnabled && current.cameraEnabled,
+  };
 }
 
 const emptyPreferences: DevicePreferences = {

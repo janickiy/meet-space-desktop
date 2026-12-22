@@ -24,6 +24,7 @@ export function assertMacDmgEvidence(evidence, expected) {
       evidence.file !== expected.filename || !Number.isSafeInteger(evidence.size) || evidence.size < 1024 ||
       !/^[a-f0-9]{64}$/.test(evidence.sha256) || evidence.imageVerified !== true || evidence.mountedPayloadVerified !== true ||
       evidence.published !== false || evidence.distributionReady !== false ||
+      evidence.appSigning !== (expected.mode === "test" ? "ad-hoc" : "verified-developer-id") ||
       (expected.mode === "test" && (evidence.signing !== "disabled" || evidence.notarization !== "not-performed")) ||
       (expected.mode === "release" && (evidence.signing !== "verified-developer-id" || evidence.notarization !== "accepted-stapled")))
     throw new Error("Invalid macOS DMG verification evidence");

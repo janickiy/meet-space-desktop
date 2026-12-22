@@ -3,8 +3,10 @@ import tls from "node:tls";
 import "./network/ws-runtime";
 import WebSocket from "ws";
 import type { DesktopHttpRequest, DesktopHttpResponse, DesktopProbeResult, DesktopResponseHeaders, DesktopServerState, DesktopSocketRequest, DesktopTransportEvent } from "./shared/contracts";
-import type { NativeRequest, NativeResponse, NativeTransport, ResponseHeaders } from "./network/transport";
+import { firstHeader, type NativeRequest, type NativeResponse, type NativeTransport, type ResponseHeaders } from "./network/transport";
 import { MAX_BINARY, MAX_JSON, authResponse, binaryPath, cookieOperation, normalizeServerOrigin, publicOperation, redactCredentials, validId, validRequestId, validateApiPath } from "./network/policy";
+import { ServerProfiles } from "./server/profiles";
+import type { NativeNotificationIdentity, NativeNotificationPreferences } from "./native-notifications";
 import { CookieVault, type Cipher } from "./session/vault";
 import { safeAssetFilename, signedAssetUrl, validateAsset, type NativeAsset } from "./asset-policy";
 
@@ -20,15 +22,13 @@ export interface NativeAssetLease {
   release(): void;
   request(options: Pick<NativeRequest, "onHeaders" | "onChunk"> & { range?: string }): Promise<NativeResponse>;
 }
-type NotificationPreferences = { invitation: boolean; reminder: boolean; recording: boolean; summary: boolean };
-import { ServerProfiles } from "./server/profiles";
 
 export interface DesktopBrokerOptions {
   onIdentityInvalidated?(): void;
-  onIdentityChanged?(identity: { profileId: string; userId: string } | null): void;
+  onIdentityChanged?(identity: NativeNotificationIdentity | null): void;
   onNotificationEvent?(event: unknown): void;
   onAccountEvent?(event: unknown): void;
-  onNotificationPreferences?(preferences: NotificationPreferences): void;
+  onNotificationPreferences?(preferences: NativeNotificationPreferences): void;
   onNotificationUnread?(count: number): void;
   transport: NativeTransport;
   cipher: Cipher;
@@ -37,7 +37,11 @@ export interface DesktopBrokerOptions {
   createSocket?: (url: string, protocols: string[], options: WebSocket.ClientOptions) => WebSocket;
 }
 interface Operation { controller: AbortController; epoch: number }
-interface SocketRecord extends Operation { socket?: WebSocket; conferenceId?: string; messages: number; window: number; incoming: number; incomingWindow: number }
+interface Renewal {
+  operation: Operation;
+  waiters: Map<Operation, (result: DesktopHttpResponse | Error) => void>;
+}
+interface SocketRecord extends Operation { socket?: WebSocket; detach?: () => void; conferenceId?: string; messages: number; window: number; incoming: number; incomingWindow: number }
 interface Identity { jwt: string; userId: string; marker: string; guest: boolean }
 const AUTH = "/api/v1/auth/";
 const encoder = new TextEncoder();
@@ -58,19 +62,55 @@ function assertJSON(value: unknown, depth = 0): void {
   }
 }
 function jsonBody(value: unknown): Uint8Array { assertJSON(value); const bytes = encoder.encode(JSON.stringify(value)); if (bytes.length > MAX_JSON) throw new Error("request_too_large"); return bytes; }
-function header(headers: ResponseHeaders, name: string): string { const value = headers[name]; return Array.isArray(value) ? value[0] ?? "" : value ?? ""; }
 function publicHeaders(headers: ResponseHeaders): DesktopResponseHeaders {
   const result: DesktopResponseHeaders = {};
-  for (const key of ["content-type", "retry-after"] as const) { const value = header(headers, key); if (value && value.length <= 200 && !/[\r\n]/.test(value)) result[key] = value; }
+  for (const key of ["content-type", "retry-after"] as const) { const value = firstHeader(headers, key); if (value && value.length <= 200 && !/[\r\n]/.test(value)) result[key] = value; }
   return result;
+}
+// Authentication may rotate while a request is in flight. The response must
+// also be scrubbed against what this particular exchange actually sent.
+function requestSecrets(headers: Record<string, string>): string[] {
+  return [headers.Authorization?.replace(/^Bearer /, "") ?? "",
+    ...(headers.Cookie ?? "").split("; ").map(pair => pair.slice(pair.indexOf("=") + 1))].filter(Boolean);
 }
 function decodeJSON(response: NativeResponse): unknown {
   if (!response.body.length && response.status === 204) return null;
-  if (!/^application\/json(?:\s*;|$)/i.test(header(response.headers, "content-type"))) throw new Error("invalid_response");
+  if (!/^application\/json(?:\s*;|$)/i.test(firstHeader(response.headers, "content-type"))) throw new Error("invalid_response");
   try { const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(response.body)); assertJSON(value); return value; }
   catch { throw new Error("invalid_response"); }
 }
 function successful(status: number): boolean { return status >= 200 && status < 300; }
+
+// Keep only outstanding jobs. A chain of Promise tails cannot release queued
+// closures until the active operation settles, even after the renderer is gone.
+class BrokerQueue {
+  private pending: Array<{ run(): Promise<void>; reject(error: Error): void }> = [];
+  private active = false;
+  enqueue<T>(work: () => Promise<T>): Promise<T> {
+    if (this.pending.length + Number(this.active) >= 64) return Promise.reject(new Error("request_limit"));
+    return new Promise<T>((resolve, reject) => {
+      this.pending.push({ reject, run: async () => {
+        try { resolve(await work()); } catch (error) { reject(error); }
+      } });
+      if (!this.active && this.pending.length === 1) queueMicrotask(() => this.drain());
+    });
+  }
+  private async drain(): Promise<void> {
+    if (this.active) return;
+    this.active = true;
+    try {
+      while (this.pending.length) await this.pending.shift()!.run();
+    } finally { this.active = false; }
+  }
+  cancelPending(): void {
+    for (const job of this.pending.splice(0)) job.reject(new Error("stale_request"));
+  }
+}
+
+// ws may emit an asynchronous error when a CONNECTING socket is terminated.
+// These handlers never reference the broker, the request, or its ticket.
+function ignoreTerminationError(): void {}
+function finishedTerminating(this: WebSocket): void { this.off("error", ignoreTerminationError); }
 
 /** Selected-server authority and credentials live here, never in the renderer. */
 export class MeetSpaceBroker {
@@ -84,9 +124,9 @@ export class MeetSpaceBroker {
   private operations = new Map<string, Operation>();
   private sockets = new Map<string, SocketRecord>();
   private streams = new Map<string, Operation>();
-  private refreshPromise: Promise<boolean> | null = null;
-  private authQueue: Promise<unknown> = Promise.resolve();
-  private profileQueue: Promise<unknown> = Promise.resolve();
+  private readonly renewals = new Map<string, Renewal>();
+  private readonly authQueue = new BrokerQueue();
+  private readonly profileQueue = new BrokerQueue();
   private revoking = new Set<string>();
   private preferencesInFlight = new Set<string>();
   constructor(private readonly options: DesktopBrokerOptions) {
@@ -252,9 +292,8 @@ export class MeetSpaceBroker {
     } catch (error) { release(); throw error; }
   }
   private ordered<T>(kind: "auth" | "profile", work: () => Promise<T>): Promise<T> {
-    const next = (kind === "auth" ? this.authQueue : this.profileQueue).catch(() => {}).then(work);
-    if (kind === "auth") this.authQueue = next; else this.profileQueue = next;
-    return next;
+    if (this.disposed) return Promise.reject(new Error("stale_request"));
+    return (kind === "auth" ? this.authQueue : this.profileQueue).enqueue(work);
   }
   private async request(origin: string, pathname: string, operation: Operation, options: Partial<NativeRequest> & { method?: string } = {}): Promise<NativeResponse> {
     this.check(operation);
@@ -266,9 +305,9 @@ export class MeetSpaceBroker {
     try {
       const response = await this.request(origin, "/version", operation);
       const version = decodeJSON(response);
-      // The official 0.4.0 source release implements API v1 too; its product
-      // version must not be mistaken for the API contract's major version.
-      if (!successful(response.status) || !record(version) || typeof version.version !== "string" || !/^v?(?:0\.4\.0|1\.\d+\.\d+)(?:[-+.][A-Za-z0-9_.+-]+)?$/.test(version.version) || version.version.length > 100 || typeof version.commit !== "string" || !/^[a-f0-9]{7,40}$/.test(version.commit) || typeof version.buildTime !== "string" || !Number.isFinite(Date.parse(version.buildTime))) throw new Error("incompatible_server");
+      // Both installer families ship API v1. Keep the product versions
+      // separate from the authenticated endpoint checks below.
+      if (!successful(response.status) || !record(version) || typeof version.version !== "string" || !/^v?(?:0\.4\.0|0\.6\.[12]|1\.\d+\.\d+)(?:[-+.][A-Za-z0-9_.+-]+)?$/.test(version.version) || version.version.length > 100 || typeof version.commit !== "string" || !/^[a-f0-9]{7,40}$/.test(version.commit) || typeof version.buildTime !== "string" || !Number.isFinite(Date.parse(version.buildTime))) throw new Error("incompatible_server");
       for (const path of [AUTH + "me", "/api/v1/capabilities"]) {
         const probe = await this.request(origin, path, operation);
         const data = decodeJSON(probe);
@@ -287,15 +326,18 @@ export class MeetSpaceBroker {
       const existing = this.profiles.items.find((item) => item.id === id);
       if (!existing && this.profiles.items.length >= 20) throw new Error("server_limit");
       const profile = { id, origin, label: label.trim(), version: probe.version, commit: probe.commit, lastCheckedAt: new Date().toISOString() };
-      if (existing) Object.assign(existing, profile); else this.profiles.items.push(profile);
-      await this.profiles.save(); this.emit({ kind: "servers", type: "changed", state: this.serversState() }); return this.serversState();
+      const items = existing ? this.profiles.items.map(item => item.id === id ? profile : item) : [...this.profiles.items, profile];
+      await this.profiles.persist(items, this.profiles.selectedId);
+      this.profiles.items = items;
+      this.emit({ kind: "servers", type: "changed", state: this.serversState() }); return this.serversState();
     });
   }
   selectServer(id: unknown): Promise<DesktopServerState> {
     return this.ordered("profile", async () => {
       if (typeof id !== "string" || !this.profiles.items.some((item) => item.id === id)) throw new Error("server_not_found");
       if (this.profiles.selectedId !== id) {
-        this.invalidateIdentity(); this.generation++; this.profiles.selectedId = id; await this.profiles.save();
+        await this.profiles.persist(this.profiles.items, id);
+        this.invalidateIdentity(); this.generation++; this.profiles.selectedId = id;
         this.emit({ kind: "servers", type: "changed", state: this.serversState() });
       }
       void this.flushRevocations(id); return this.serversState();
@@ -309,14 +351,31 @@ export class MeetSpaceBroker {
       this.demandStorage();
       const selected = id === this.profiles.selectedId;
       if (selected) this.invalidateIdentity();
-      try { await this.vault.remove(id); }
-      catch { this.storageReady = false; throw new Error("secure_storage_unavailable"); }
-      if (selected) { this.generation++; this.profiles.selectedId = null; }
-      this.profiles.items = this.profiles.items.filter((item) => item.id !== id);
-      await this.profiles.save(); this.emit({ kind: "servers", type: "changed", state: this.serversState() }); return this.serversState();
+      const items = this.profiles.items.filter((item) => item.id !== id);
+      try {
+        try { await this.vault.remove(id); }
+        catch { this.storageReady = false; throw new Error("secure_storage_unavailable"); }
+        await this.profiles.persist(items, selected ? null : this.profiles.selectedId);
+        if (selected) this.profiles.selectedId = null;
+        this.profiles.items = items;
+      } finally {
+        if (selected) {
+          // A login may have queued during either disk write. Even on failure the
+          // old identity is gone, so the renderer must drop its cached session.
+          this.closeConnections(false);
+          this.generation++;
+        }
+        this.emit({ kind: "servers", type: "changed", state: this.serversState() });
+      }
+      return this.serversState();
     }));
   }
   resetConnections(notify = false): void {
+    this.profileQueue.cancelPending();
+    this.authQueue.cancelPending();
+    this.closeConnections(notify);
+  }
+  private closeConnections(notify: boolean): void {
     this.epoch++;
     for (const operation of this.operations.values()) operation.controller.abort();
     this.operations.clear();
@@ -328,17 +387,21 @@ export class MeetSpaceBroker {
       this.streamClose(id);
       if (notify) this.emit({ kind: "stream", id, type: "error", error: { code: "stream_unavailable", message: "Подключение обновляется после сна." } });
     }
-    this.refreshPromise = null;
   }
   private invalidateIdentity(except?: Operation): void {
     this.options.onIdentityInvalidated?.();
     try { this.options.onIdentityChanged?.(null); } catch { /* Native observer only. */ }
     this.epoch++;
-    for (const [id, operation] of this.operations) if (operation !== except) { operation.controller.abort(); this.operations.delete(id); }
+    // A bootstrap refresh can establish the first identity on behalf of several callers.
+    const renewing = except && [...this.renewals.values()].find(group => group.operation === except);
+    for (const [id, operation] of this.operations) {
+      if (operation === except || renewing?.waiters.has(operation)) operation.epoch = this.epoch;
+      else { operation.controller.abort(); this.operations.delete(id); }
+    }
     for (const id of [...this.sockets.keys()]) this.socketClose(id);
     for (const id of [...this.streams.keys()]) this.streamClose(id);
     if (except) except.epoch = this.epoch;
-    this.identity = null; this.refreshPromise = null;
+    this.identity = null;
   }
   cancel(id: unknown): void {
     if (!validRequestId(id)) throw new Error("invalid_request");
@@ -350,7 +413,7 @@ export class MeetSpaceBroker {
     if (cookieOperation(pathname) && this.storageReady) { const cookie = this.vault.header(profileId, pathname); if (cookie) headers.Cookie = cookie; }
     return headers;
   }
-  private async acceptIdentity(value: unknown, response: NativeResponse, profileId: string, pathname: string, operation: Operation): Promise<unknown> {
+  private async acceptIdentity(value: unknown, response: NativeResponse, profileId: string, pathname: string, operation: Operation, secrets: string[]): Promise<unknown> {
     this.check(operation); this.demandStorage();
     if (!record(value) || typeof value.accessToken !== "string" || !value.accessToken || value.accessToken.length > 8192 || /[\s\u0000-\u001f\u007f]/.test(value.accessToken) || !record(value.user) || !validId(value.user.id) || typeof value.expiresIn !== "number" || value.expiresIn <= 0 || value.expiresIn > 86400) throw new Error("invalid_response");
     const guest = pathname.endsWith("/guest");
@@ -374,29 +437,91 @@ export class MeetSpaceBroker {
       try { this.options.onIdentityChanged?.(guest ? null : { profileId, userId: value.user.id }); } catch { /* Native observer only. */ }
       void this.loadNotificationPreferences().catch(() => {});
     }
-    return { ...(this.sanitize(value) as object), accessToken: marker };
+    return { ...(this.sanitize(value, secrets) as object), accessToken: marker };
   }
-  private async refresh(operation: Operation): Promise<boolean> {
-    if (this.identity?.guest) return false;
+  /** Each caller can leave immediately. Only the last departure cancels the shared transport. */
+  private renew(caller: Operation, userId?: string): Promise<DesktopHttpResponse> {
+    this.check(caller);
     this.demandStorage();
-    if (!this.refreshPromise) {
-      const epoch = this.epoch;
-      this.refreshPromise = this.ordered("auth", async () => {
-        this.check(operation);
-        const profile = this.profiles.selected();
-        const response = await this.request(profile.origin, AUTH + "refresh", operation, { method: "POST", headers: { ...this.credentials(profile.id, AUTH + "refresh", false), "Content-Type": "application/json" }, body: jsonBody(this.identity ? { userId: this.identity.userId } : {}) });
-        const value = decodeJSON(response);
-        if (!successful(response.status)) return false;
-        await this.acceptIdentity(value, response, profile.id, AUTH + "refresh", operation); return true;
-      }).finally(() => { if (this.epoch === epoch) this.refreshPromise = null; });
+    const key = userId ?? "";
+    let flight = this.renewals.get(key);
+    if (!flight) {
+      const group: Renewal = { operation: { epoch: this.epoch, controller: new AbortController() }, waiters: new Map() };
+      this.renewals.set(key, group);
+      flight = group;
+      const finish = (result: DesktopHttpResponse | Error) => {
+        if (this.renewals.get(key) === group) this.renewals.delete(key);
+        for (const settle of group.waiters.values()) settle(result);
+      };
+      void this.ordered("auth", () => this.exchangeRefresh(group.operation, userId))
+        .then(finish, error => finish(error instanceof Error ? error : new Error("invalid_response")));
     }
-    const result = await this.refreshPromise; this.check(operation); return result;
+    const group = flight;
+    return new Promise((resolve, reject) => {
+      const signal = caller.controller.signal;
+      const cancel = () => {
+        group.waiters.delete(caller);
+        if (!group.waiters.size) {
+          if (this.renewals.get(key) === group) this.renewals.delete(key);
+          group.operation.controller.abort();
+        }
+        reject(new Error("stale_request"));
+      };
+      group.waiters.set(caller, result => {
+        signal.removeEventListener("abort", cancel);
+        group.waiters.delete(caller);
+        if (result instanceof Error) reject(result);
+        else resolve(result);
+      });
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+  }
+  private async exchangeRefresh(operation: Operation, userId?: string): Promise<DesktopHttpResponse> {
+    this.check(operation);
+    const profile = this.profiles.selected(), path = AUTH + "refresh";
+    const headers = { ...this.credentials(profile.id, path, false), "Content-Type": "application/json" };
+    const secrets = requestSecrets(headers);
+    const response = await this.request(profile.origin, path, operation, {
+      method: "POST", headers,
+      body: jsonBody(userId ? { userId } : {}),
+    });
+    let body = decodeJSON(response);
+    if (successful(response.status)) {
+      if (userId && (!record(body) || !record(body.user) || body.user.id !== userId)) throw new Error("invalid_response");
+      body = await this.acceptIdentity(body, response, profile.id, path, operation, secrets);
+    } else {
+      this.check(operation);
+      try { await this.vault.accept(profile.id, path, response.headers["set-cookie"]); }
+      catch { this.storageReady = false; throw new Error("secure_storage_unavailable"); }
+      body = this.sanitize(body, secrets);
+    }
+    this.check(operation);
+    return { status: response.status, body, headers: this.sanitize(publicHeaders(response.headers), secrets) as DesktopResponseHeaders };
+  }
+  private async recover401(operation: Operation, used: Identity): Promise<"renewed" | "expired" | "attempted"> {
+    this.check(operation);
+    if (used.guest) return "expired";
+    // A late 401 may refer to a credential already replaced by a completed refresh.
+    if (this.demandIdentity(used.marker) !== used) return "renewed";
+    const response = await this.renew(operation, used.userId);
+    this.check(operation);
+    return successful(response.status) ? "renewed" : response.status === 401 ? "expired" : "attempted";
   }
   private async authenticatedRequest(pathname: string, operation: Operation, options: Partial<NativeRequest> = {}): Promise<NativeResponse> {
     const profile = this.profiles.selected();
     if (pathname !== AUTH + "logout") void this.flushRevocations(profile.id);
-    let response = await this.request(profile.origin, pathname, operation, { ...options, headers: { ...options.headers, Authorization: `Bearer ${this.identity!.jwt}` } });
-    if (response.status === 401 && await this.refresh(operation)) response = await this.request(profile.origin, pathname, operation, { ...options, headers: { ...options.headers, Authorization: `Bearer ${this.identity!.jwt}` } });
+    const used = this.identity!;
+    let response = await this.request(profile.origin, pathname, operation, { ...options, headers: { ...options.headers, Authorization: `Bearer ${used.jwt}` } });
+    // Internal reads and single-use socket ticket acquisition have no user-visible side effects.
+    if (response.status === 401) {
+      const outcome = await this.recover401(operation, used);
+      this.check(operation);
+      if (outcome === "attempted" && pathname.endsWith("/ws-ticket")) throw new Error("socket_unavailable");
+      if (outcome === "renewed") {
+        const headers = { ...options.headers, Authorization: `Bearer ${this.demandIdentity(used.marker).jwt}` };
+        response = await this.request(profile.origin, pathname, operation, { ...options, headers });
+      }
+    }
     return response;
   }
   async http(input: unknown): Promise<DesktopHttpResponse> {
@@ -432,21 +557,75 @@ export class MeetSpaceBroker {
         void this.flushRevocations(profile.id);
         return { status: 200, body: { status: "success" }, headers: { "content-type": "application/json" } };
       }
+      if (pathname === AUTH + "refresh" && (request.body === undefined || record(request.body) &&
+          Object.keys(request.body).every(key => key === "userId") && (request.body.userId === undefined || validId(request.body.userId)))) {
+        const result = await this.renew(operation, request.body?.userId as string | undefined);
+        this.check(operation);
+        return result;
+      }
       const execute = async (): Promise<DesktopHttpResponse> => {
         this.check(operation);
         const guestResume = pathname.endsWith("/guest") && request.token != null;
         const headers = { ...this.credentials(profile.id, pathname, !publicRequest || guestResume), ...(body ? { "Content-Type": request.contentType ?? "application/json" } : {}) };
-        const options: Partial<NativeRequest> = { method: request.method, headers, body, maxResponseBytes: request.responseType === "binary" ? MAX_BINARY : MAX_JSON, onUploadProgress: request.bytes ? (loaded, total) => this.emit({ kind: "progress", id: request.id, percent: total ? Math.round(loaded * 100 / total) : 0 }) : undefined };
+        let sentAs = this.identity;
+        const secrets = requestSecrets(headers);
+        const options: Partial<NativeRequest> = {
+          method: request.method, headers, body, maxResponseBytes: request.responseType === "binary" ? MAX_BINARY : MAX_JSON,
+          onUploadProgress: request.bytes ? (loaded, total) => {
+            if (this.operations.get(request.id) === operation && !operation.controller.signal.aborted)
+              this.emit({ kind: "progress", id: request.id, percent: total ? Math.round(loaded * 100 / total) : 0 });
+          } : undefined,
+        };
         let response = await this.request(profile.origin, request.path, operation, options);
-        if (!publicRequest && !authResponse(pathname) && response.status === 401 && await this.refresh(operation)) response = await this.request(profile.origin, request.path, operation, { ...options, headers: { ...headers, Authorization: `Bearer ${this.identity!.jwt}` } });
-        if (request.responseType === "binary" && successful(response.status)) return { status: response.status, body: response.body, headers: this.sanitize(publicHeaders(response.headers)) as DesktopResponseHeaders };
+        let recovery: DesktopResponseHeaders["x-meetspace-auth-recovery"];
+        if (!publicRequest && sentAs && !authResponse(pathname) && response.status === 401) {
+          const outcome = await this.recover401(operation, sentAs);
+          this.check(operation);
+          recovery = outcome === "expired" ? "expired" : "attempted";
+          // Do not resend a mutation, even when the new credential is already available.
+          if (request.method === "GET" && outcome === "renewed") {
+            sentAs = this.demandIdentity(sentAs.marker);
+            const renewedHeaders = this.credentials(profile.id, pathname, true);
+            secrets.push(...requestSecrets(renewedHeaders));
+            response = await this.request(profile.origin, request.path, operation, { ...options, headers: renewedHeaders });
+          }
+        }
+        if (request.responseType === "binary" && successful(response.status)) return { status: response.status, body: response.body, headers: this.sanitize(publicHeaders(response.headers), secrets) as DesktopResponseHeaders };
+        if (request.method === "DELETE" && pathname === AUTH + "me" && successful(response.status)) {
+          // A successful DELETE is irreversible, even with malformed response JSON.
+          // Redact with the original credentials, then always retire the session.
+          this.check(operation);
+          const userId = this.demandIdentity(request.token).userId;
+          let result: DesktopHttpResponse | undefined;
+          try {
+            const body = this.sanitize(decodeJSON(response), secrets);
+            const headers = this.sanitize(publicHeaders(response.headers), secrets) as DesktopResponseHeaders;
+            result = { status: response.status, body, headers };
+          } catch { /* Report invalid_response after local cleanup. */ }
+          this.invalidateIdentity(operation);
+          try { await this.vault.logout(profile.id, userId, true); }
+          catch { this.storageReady = false; }
+          this.check(operation);
+          if (!this.storageReady || !result) {
+            // A rejected request bypasses the renderer's normal account switch.
+            this.generation++;
+            this.emit({ kind: "servers", type: "changed", state: this.serversState() });
+            throw new Error(this.storageReady ? "invalid_response" : "secure_storage_unavailable");
+          }
+          return result;
+        }
         let value = decodeJSON(response);
-        if (authResponse(pathname) && successful(response.status)) value = await this.acceptIdentity(value, response, profile.id, pathname, operation);
+        if (authResponse(pathname) && successful(response.status)) value = await this.acceptIdentity(value, response, profile.id, pathname, operation, secrets);
         else {
-          try { if (cookieOperation(pathname)) await this.vault.accept(profile.id, pathname, response.headers["set-cookie"]); }
+          this.check(operation);
+          // A delayed response may clear cookies that have since been rotated.
+          try {
+            if (cookieOperation(pathname) && sentAs === this.identity)
+              await this.vault.accept(profile.id, pathname, response.headers["set-cookie"]);
+          }
           catch { this.storageReady = false; throw new Error("secure_storage_unavailable"); }
           this.check(operation);
-          value = this.sanitize(value);
+          value = this.sanitize(value, secrets);
         }
         if (successful(response.status)) this.observeNotificationResponse(pathname, value);
         if (/^\/api\/v1\/conferences\/[^/]+\/recordings(?:\/[^/]+)?$/.test(pathname) && record(value)) {
@@ -460,14 +639,14 @@ export class MeetSpaceBroker {
           strip(value.item);
           if (Array.isArray(value.items)) value.items.forEach(strip);
         }
-        // Metadata can reflect credentials too. Sanitize before account deletion
-        // clears the identity/cookies; downloaded file bytes remain untouched.
-        const responseHeaders = this.sanitize(publicHeaders(response.headers)) as DesktopResponseHeaders;
-        if (request.method === "DELETE" && pathname === AUTH + "me" && successful(response.status)) { await this.vault.logout(profile.id, this.identity?.userId); this.invalidateIdentity(operation); }
+        const responseHeaders = this.sanitize(publicHeaders(response.headers), secrets) as DesktopResponseHeaders;
+        if (response.status === 401 && recovery) responseHeaders["x-meetspace-auth-recovery"] = recovery;
         return { status: response.status, body: value, headers: responseHeaders };
       };
       const identityMutation = authResponse(pathname);
-      return await (identityMutation ? this.ordered("auth", execute) : execute());
+      const result = await (identityMutation ? this.ordered("auth", execute) : execute());
+      this.check(operation);
+      return result;
     } finally { if (this.operations.get(request.id) === operation) this.operations.delete(request.id); }
   }
   private async flushRevocations(id: string): Promise<void> {
@@ -505,8 +684,25 @@ export class MeetSpaceBroker {
       const create = this.options.createSocket ?? ((address, protocols, options) => new WebSocket(address, protocols, options));
       const socket = create(url.href, request.kind === "conference" ? ["go-recorder.v1"] : [], { rejectUnauthorized: true, ca, followRedirects: false, perMessageDeflate: false, maxPayload: 256 * 1024, handshakeTimeout: 10000 });
       current.socket = socket;
-      socket.on("open", () => { if (this.sockets.get(request.id) === current) this.emit({ kind: "socket", id: request.id, type: "open" }); });
-      socket.on("message", (bytes, binary) => {
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      let waiting = false;
+      const onPong = () => { waiting = false; };
+      const dropSilentPeer = () => {
+        if (this.sockets.get(request.id) !== current) return;
+        this.socketClose(request.id);
+        this.emit({ kind: "socket", id: request.id, type: "close", code: 1006, reason: "" });
+      };
+      const onOpen = () => {
+        if (this.sockets.get(request.id) !== current || heartbeat) return;
+        heartbeat = setInterval(() => {
+          if (waiting) return dropSilentPeer();
+          waiting = true;
+          try { socket.ping(); } catch { dropSilentPeer(); }
+        }, 25_000);
+        heartbeat.unref?.();
+        this.emit({ kind: "socket", id: request.id, type: "open" });
+      };
+      const onMessage = (bytes: WebSocket.RawData, binary: boolean) => {
         if (this.sockets.get(request.id) !== current) return;
         try {
           if (binary || Buffer.byteLength(bytes as Buffer) > 256 * 1024) throw new Error();
@@ -518,14 +714,29 @@ export class MeetSpaceBroker {
           if (request.kind === "account") { try { this.options.onAccountEvent?.(safe); } catch { /* Native observer only. */ } }
           this.emit({ kind: "socket", id: request.id, type: "message", data: JSON.stringify(safe) });
         } catch { socket.close(1009, "invalid_message"); }
-      });
-      socket.on("error", () => { if (this.sockets.get(request.id) === current) this.emit({ kind: "socket", id: request.id, type: "error" }); });
-      socket.on("close", (code, reason) => {
+      };
+      const onError = () => { if (this.sockets.get(request.id) === current) this.emit({ kind: "socket", id: request.id, type: "error" }); };
+      const onClose = (code: number, reason: Buffer) => {
+        current.detach?.();
         if (this.sockets.get(request.id) !== current) return;
         this.sockets.delete(request.id);
         const safeReason = safeReasons.has(reason.toString()) ? reason.toString() : "";
         this.emit({ kind: "socket", id: request.id, type: "close", code, reason: safeReason });
-      });
+      };
+      current.detach = () => {
+        if (heartbeat) clearInterval(heartbeat);
+        socket.off("pong", onPong);
+        socket.off("open", onOpen);
+        socket.off("message", onMessage);
+        socket.off("error", onError);
+        socket.off("close", onClose);
+        current.detach = undefined;
+      };
+      socket.on("pong", onPong);
+      socket.on("open", onOpen);
+      socket.on("message", onMessage);
+      socket.on("error", onError);
+      socket.on("close", onClose);
     } catch (error) { if (this.sockets.get(request.id) === current) this.sockets.delete(request.id); current.controller.abort(); throw error; }
   }
   socketSend(id: unknown, data: unknown): void {
@@ -537,13 +748,18 @@ export class MeetSpaceBroker {
     if (!record(message) || message.version !== 1 || !validId(message.id) || message.conferenceId !== current.conferenceId || typeof message.type !== "string" || !allowedTypes.has(message.type) || typeof message.timestamp !== "string" || !Number.isFinite(Date.parse(message.timestamp))) throw new Error("invalid_request");
     if (Date.now() - current.window >= 1000) { current.window = Date.now(); current.messages = 0; }
     if (++current.messages > 40) throw new Error("request_limit");
-    current.socket.send(data, (error) => { if (error) this.emit({ kind: "socket", id, type: "error" }); });
+    current.socket.send(data, (error) => { if (error && this.sockets.get(id) === current) this.emit({ kind: "socket", id, type: "error" }); });
   }
   socketClose(id: unknown): void {
     if (!validRequestId(id)) throw new Error("invalid_request");
     const current = this.sockets.get(id); if (!current) return;
     this.sockets.delete(id); current.controller.abort();
-    if (current.socket) { current.socket.on("error", () => {}); current.socket.terminate(); }
+    if (current.socket) {
+      current.detach?.();
+      current.socket.on("error", ignoreTerminationError);
+      current.socket.once("close", finishedTerminating);
+      current.socket.terminate();
+    }
   }
   async streamOpen(input: unknown): Promise<void> {
     keys(input, ["id", "token"]);
@@ -555,17 +771,22 @@ export class MeetSpaceBroker {
   }
   private async runStream(id: string, operation: Operation): Promise<void> {
     let status = 0;
+    const used = this.identity!;
     const run = async () => {
+      this.check(operation);
+      status = 0;
       let pending = "";
       let events = 0, eventWindow = Date.now();
       const decoder = new TextDecoder("utf-8", { fatal: true });
       const profile = this.profiles.selected();
-      await this.request(profile.origin, "/api/v1/notifications/events", operation, { headers: { Authorization: `Bearer ${this.identity!.jwt}`, Accept: "text/event-stream" }, onHeaders: (code, headers) => {
+      const credential = this.demandIdentity(used.marker).jwt;
+      await this.request(profile.origin, "/api/v1/notifications/events", operation, { headers: { Authorization: `Bearer ${credential}`, Accept: "text/event-stream" }, onHeaders: (code, headers) => {
+        this.check(operation);
         status = code;
-        if (code !== 200 || !/^text\/event-stream(?:\s*;|$)/i.test(header(headers, "content-type"))) throw new Error();
+        if (code !== 200 || !/^text\/event-stream(?:\s*;|$)/i.test(firstHeader(headers, "content-type"))) throw new Error();
         // A reconnect recovers the initial preference read after a temporary outage.
         void this.loadNotificationPreferences().catch(() => {});
-        this.emit({ kind: "stream", id, type: "headers", status, headers: this.sanitize(publicHeaders(headers)) as DesktopResponseHeaders });
+        this.emit({ kind: "stream", id, type: "headers", status, headers: this.sanitize(publicHeaders(headers), [credential]) as DesktopResponseHeaders });
       }, onChunk: (chunk) => {
         this.check(operation);
         pending = (pending + decoder.decode(chunk, { stream: true })).replace(/\r\n/g, "\n");
@@ -579,7 +800,7 @@ export class MeetSpaceBroker {
           if (Date.now() - eventWindow >= 1000) { eventWindow = Date.now(); events = 0; }
           if (++events > 200) throw new Error();
           const parsed: unknown = JSON.parse(data); assertJSON(parsed);
-          const sanitized = this.sanitize(parsed);
+          const sanitized = this.sanitize(parsed, [credential]);
           try { this.options.onNotificationEvent?.(sanitized); } catch { /* Native observer only. */ }
           const safe = encoder.encode(`data: ${JSON.stringify(sanitized)}\n\n`);
           this.emit({ kind: "stream", id, type: "chunk", data: safe });
@@ -588,7 +809,19 @@ export class MeetSpaceBroker {
     };
     try {
       try { await run(); }
-      catch (error) { if (status !== 401 || !await this.refresh(operation)) throw error; await run(); }
+      catch (error) {
+        if (status !== 401) throw error;
+        status = 0;
+        const outcome = await this.recover401(operation, used);
+        this.check(operation);
+        if (outcome === "attempted") throw error;
+        if (outcome === "renewed") await run();
+        else {
+          // Deliver the broker's terminal result through the existing Response
+          // adapter. A generic stream error would keep reconnecting after expiry.
+          this.emit({ kind: "stream", id, type: "headers", status: 401, headers: { "x-meetspace-auth-recovery": "expired" } });
+        }
+      }
       if (this.streams.get(id) === operation) this.emit({ kind: "stream", id, type: "end" });
     } catch { if (this.streams.get(id) === operation && !operation.controller.signal.aborted) this.emit({ kind: "stream", id, type: "error", error: { code: status === 401 ? "authentication_required" : "stream_unavailable", message: "Поток уведомлений недоступен." } }); }
     finally { if (this.streams.get(id) === operation) this.streams.delete(id); }

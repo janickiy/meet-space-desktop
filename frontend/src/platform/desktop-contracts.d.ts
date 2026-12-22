@@ -64,6 +64,8 @@ export interface DesktopHttpRequest {
 export interface DesktopResponseHeaders {
   "content-type"?: string;
   "retry-after"?: string;
+  /** Broker-only result, never copied from the server. */
+  "x-meetspace-auth-recovery"?: "expired" | "attempted";
 }
 export interface DesktopHttpResponse {
   status: number;
@@ -135,6 +137,7 @@ export interface DesktopNativePreferences {
   startAtLogin: boolean;
   startupSupported: boolean;
   notificationsSupported: boolean;
+  notificationDeliveryFailed?: boolean;
   trayAvailable: boolean;
   trayStatus?: "checking" | "available" | "unavailable";
   startupReason?:
@@ -213,6 +216,7 @@ export interface SshInstallerState {
   };
   preflight?: {
     domain: string;
+    tlsMode?: SshInstallerTlsMode;
     publicIpv4?: string;
     ready: boolean;
     checkedAt: string;
@@ -225,6 +229,11 @@ export interface SshInstallerState {
   };
   plan?: {
     hash: string;
+    publicOrigin: string;
+    httpsPort: number;
+    nginxProxyPort?: number;
+    httpMode?: "direct" | "nginx" | "external";
+    owner443?: string;
     version: string;
     commit: string;
     options: {
@@ -261,6 +270,7 @@ export interface SshInstallerState {
   ticket?: {
     jobId: string;
     domain: string;
+    publicOrigin: string;
     host: string;
     port: number;
     user: string;
@@ -290,6 +300,7 @@ export interface SshInstallerState {
       errorCode?: string;
     }>;
     errorCode?: string;
+    errorMessage?: string;
     terminal: boolean;
   };
   error?: { code: string; message: string };

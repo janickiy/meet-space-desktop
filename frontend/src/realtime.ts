@@ -1,3 +1,9 @@
+import {
+  useCurrentSessionCheck,
+  reconnectBackoff,
+  refreshRealtimeQuery,
+  reconnectAllowed,
+} from "./realtimeRecovery";
 import { getAccessToken } from "./api";
 import { isDesktopBuild } from "./platform/build";
 import { DesktopSocket, type RealtimeSocket } from "./platform/transport";
@@ -90,10 +96,10 @@ export function useRealtime(
   clientId?: string,
 ) {
   const queryClient = useQueryClient();
+  const currentSession = useCurrentSessionCheck();
   const [state, setState] = useState<RealtimeState | null>(null);
   const [status, setStatus] = useState("Отключено");
   const [error, setError] = useState<Error | null>(null);
-  const [events, setEvents] = useState<string[]>([]);
   const [generation, setGeneration] = useState(0);
   const socket = useRef<RealtimeSocket | null>(null);
   const listener = useRef<
@@ -165,15 +171,24 @@ export function useRealtime(
      */ () => {
       setState(null);
       setError(null);
-      setEvents([]);
-      if (!enabled) {
+      if (!enabled || !currentSession()) {
         setStatus("Отключено");
         return;
       }
       let disposed = false;
-      let retry = 0;
+      const backoff = reconnectBackoff();
+      const seen = new Set<string>();
+      let reconnecting = false;
       let rosterKey = "";
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const retry = () => {
+        if (disposed || !currentSession() || timer !== undefined) return;
+        reconnecting = true;
+        timer = setTimeout(() => {
+          timer = undefined;
+          void connect();
+        }, backoff.delay());
+      };
       let chatTimer: ReturnType<typeof setTimeout> | undefined;
       let chatDirty = false;
       /**
@@ -195,17 +210,11 @@ export function useRealtime(
            * @returns следующее состояние, рассчитанное из предыдущего значения.
            */ () => {
             chatTimer = undefined;
-            if (disposed) return;
+            if (disposed || !currentSession()) return;
             if (chatDirty)
-              void queryClient.invalidateQueries(
-                { queryKey: ["chat", conferenceId] },
-                { cancelRefetch: false },
-              );
+              refreshRealtimeQuery(queryClient, ["chat", conferenceId]);
             chatDirty = false;
-            void queryClient.invalidateQueries(
-              { queryKey: ["chat-read", conferenceId] },
-              { cancelRefetch: false },
-            );
+            refreshRealtimeQuery(queryClient, ["chat-read", conferenceId]);
           },
           200,
         );
@@ -233,8 +242,8 @@ export function useRealtime(
        * @returns Promise, который после завершения операции возвращает: значение не возвращается; функция выполняет описанные действия и обновляет нужное состояние.
        */
       const connect = async () => {
-        if (disposed) return;
-        setStatus(retry ? "Переподключение…" : "Подключение…");
+        if (disposed || !currentSession()) return;
+        setStatus(reconnecting ? "Переподключение…" : "Подключение…");
         try {
           let ws: RealtimeSocket;
           if (isDesktopBuild) {
@@ -253,7 +262,7 @@ export function useRealtime(
               abort.signal,
               clientId,
             );
-            if (disposed) return;
+            if (disposed || !currentSession()) return;
             ws = new WebSocket(
               websocketURL(conferenceId, ticket),
               "go-recorder.v1",
@@ -267,15 +276,12 @@ export function useRealtime(
              *
              * @returns значение не возвращается; функция выполняет описанные действия и обновляет нужное состояние.
              */ () => {
-              if (!disposed) {
+              if (!disposed && currentSession() && socket.current === ws) {
+                backoff.opened();
                 setStatus("Подключено");
                 setError(null);
-                void queryClient.invalidateQueries({
-                  queryKey: ["chat", conferenceId],
-                });
-                void queryClient.invalidateQueries({
-                  queryKey: ["chat-read", conferenceId],
-                });
+                refreshRealtimeQuery(queryClient, ["chat", conferenceId]);
+                refreshRealtimeQuery(queryClient, ["chat-read", conferenceId]);
                 // После переподключения сверяем запись: события во время обрыва не повторяются.
                 void queryClient.invalidateQueries({
                   queryKey: ["recordings", conferenceId],
@@ -291,21 +297,17 @@ export function useRealtime(
              *
              * @returns значение не возвращается; функция выполняет описанные действия и обновляет нужное состояние.
              */ (message) => {
-              if (disposed || typeof message.data !== "string") return;
+              if (
+                disposed ||
+                !currentSession() ||
+                socket.current !== ws ||
+                typeof message.data !== "string"
+              )
+                return;
               const e = parseRealtime(message.data, conferenceId);
-              if (!e) return;
-              // Показываем только имена событий; полные SDP, ICE и билеты не выводятся.
-              if (e.type !== "reaction.created" && !e.type.startsWith("chat."))
-                setEvents(
-                  /**
-                   * Обработчик setEvents вычисляет следующее React-состояние из предыдущего значения.
-                   *
-                   * @args
-                   *   - old — предыдущее состояние перед вычислением нового.
-                   *
-                   * @returns следующее состояние, рассчитанное из предыдущего значения.
-                   */ (old) => [e.type, ...old].slice(0, 8),
-                );
+              if (!e || !e.id || e.id.length > 128 || seen.has(e.id)) return;
+              seen.add(e.id);
+              if (seen.size > 256) seen.delete(seen.values().next().value!);
               if (
                 e.type.startsWith("participant.") &&
                 !["participant.connected", "participant.disconnected"].includes(
@@ -333,7 +335,6 @@ export function useRealtime(
                   Array.isArray(next.participants)
                 ) {
                   setState(next);
-                  retry = 0;
                   const key =
                     next.status +
                     next.participants
@@ -372,7 +373,7 @@ export function useRealtime(
              *
              * @returns значение не возвращается; функция выполняет описанные действия и обновляет нужное состояние.
              */ () => {
-              if (!disposed)
+              if (!disposed && currentSession() && socket.current === ws)
                 setError(
                   new Error("Не удалось подключиться к realtime-сервису."),
                 );
@@ -386,53 +387,25 @@ export function useRealtime(
              *
              * @returns значение не возвращается; функция выполняет описанные действия и обновляет нужное состояние.
              */ (event) => {
-              if (socket.current === ws) socket.current = null;
-              if (disposed) return;
+              if (disposed || !currentSession() || socket.current !== ws)
+                return;
+              socket.current = null;
               setState(null);
               setStatus("Связь потеряна");
               invalidate();
-              if (
-                event.code === 1008 &&
-                ![
-                  "broker_unavailable",
-                  "slow_client",
-                  "state_unavailable",
-                  "authentication_unavailable",
-                ].includes(event.reason)
-              ) {
-                if (
-                  ["authentication_expired", "authentication_revoked"].includes(
-                    event.reason,
-                  )
-                )
-                  void api.me().catch(
-                    /**
-                     * Обработчик catch выполняет переданный шаг вызова catch в состоянии связи и WebRTC-медиа.
-                     *
-                     *
-                     * @returns значение не возвращается; функция выполняет описанные действия и обновляет нужное состояние.
-                     */ () => {},
+              void reconnectAllowed(event, abort.signal).then((allowed) => {
+                if (disposed || !currentSession()) return;
+                if (allowed) retry();
+                else
+                  setError(
+                    new Error(
+                      "Подключение закрыто. Проверьте доступ к конференции.",
+                    ),
                   );
-                setError(
-                  new Error(
-                    "Подключение закрыто. Проверьте доступ к конференции.",
-                  ),
-                );
-                return;
-              }
-              timer = setTimeout(
-                /**
-                 * Обработчик setTimeout выполняет отложенную либо периодическую часть операции.
-                 *
-                 *
-                 * @returns следующее состояние, рассчитанное из предыдущего значения.
-                 */
-                () => void connect(),
-                Math.min(30000, 1000 * 2 ** Math.min(retry++, 5)),
-              );
+              });
             };
         } catch (cause) {
-          if (disposed) return;
+          if (disposed || !currentSession()) return;
           setStatus("Не подключено");
           setError(
             cause instanceof Error ? cause : new Error("Ошибка подключения"),
@@ -444,16 +417,7 @@ export function useRealtime(
             invalidate();
             return;
           }
-          timer = setTimeout(
-            /**
-             * Обработчик setTimeout выполняет отложенную либо периодическую часть операции.
-             *
-             *
-             * @returns следующее состояние, рассчитанное из предыдущего значения.
-             */
-            () => void connect(),
-            Math.min(30000, 1000 * 2 ** Math.min(retry++, 5)),
-          );
+          retry();
         }
       };
       void connect();
@@ -479,7 +443,7 @@ export function useRealtime(
         }
       };
     },
-    [conferenceId, enabled, clientId, generation, queryClient],
+    [conferenceId, enabled, clientId, generation, queryClient, currentSession],
   );
   /**
    * send передаёт исходящее событие через действующее соединение.
@@ -492,7 +456,12 @@ export function useRealtime(
    */
   const send = (type: ClientRealtimeType, data: unknown) => {
     const ws = socket.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 131072)
+    if (
+      !currentSession() ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN ||
+      ws.bufferedAmount > 131072
+    )
       throw new Error("Realtime-соединение недоступно или перегружено.");
     const e: RealtimeEvent = {
       version: 1,
@@ -509,7 +478,6 @@ export function useRealtime(
     state,
     status,
     error,
-    events,
     send,
     onEvent: listener,
     subscribe,

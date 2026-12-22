@@ -1,5 +1,5 @@
 import { MessageCircle, Mic, Phone, ShieldCheck, Video } from "lucide-react";
-import { PRODUCT_NAME } from "../brand";
+import { DESKTOP_BRAND_MARK, PRODUCT_NAME } from "../brand";
 import "./welcome-panel.css";
 
 /** Static onboarding artwork, independent of user/device/session state. */
@@ -7,12 +7,7 @@ export function WelcomePanel({ installer = false }: { installer?: boolean }) {
   return (
     <aside className="reference-welcome on-side">
       <div className="on-logo">
-        <img
-          src="/branding/desktop-brand-mark.svg"
-          width="32"
-          height="32"
-          alt=""
-        />
+        <img src={DESKTOP_BRAND_MARK} width="32" height="32" alt="" />
         <span>
           {PRODUCT_NAME}
           <span className="on-logo-dot">.</span>

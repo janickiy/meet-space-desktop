@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { CircleHelp } from "lucide-react";
-import { PRODUCT_NAME } from "../brand";
+import { DESKTOP_BRAND_MARK, PRODUCT_NAME } from "../brand";
 import { appBuild } from "../buildInfo";
 import { IconButton, Modal } from "./ui";
 
@@ -10,12 +10,7 @@ export function EntryFrame({ children }: { children: ReactNode }) {
     <div className="entry-frame">
       <header className="entry-title">
         <span className="desktop-brand">
-          <img
-            src="/branding/desktop-brand-mark.svg"
-            width="26"
-            height="29"
-            alt=""
-          />
+          <img src={DESKTOP_BRAND_MARK} width="26" height="29" alt="" />
           <strong>{PRODUCT_NAME}</strong>
         </span>
         <IconButton label="Помощь со входом" onClick={() => setHelp(true)}>

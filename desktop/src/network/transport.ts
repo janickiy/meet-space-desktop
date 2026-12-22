@@ -23,8 +23,12 @@ export interface NativeResponse {
 export interface NativeTransport {
   request(input: NativeRequest): Promise<NativeResponse>;
 }
-export type TransportRequest = NativeRequest;
-export type TransportResponse = NativeResponse;
+
+/** For single-valued response fields only. Set-Cookie is consumed as a complete list. */
+export function firstHeader(headers: ResponseHeaders, name: string): string {
+  const value = headers[name];
+  return Array.isArray(value) ? value[0] ?? "" : value ?? "";
+}
 
 /** Error details can contain credential-bearing URLs. Expose only these static codes. */
 export function networkErrorCode(error: unknown): string {
@@ -76,13 +80,25 @@ function execute(
       const events: EventEmitter = request;
       events.on("error", (error: unknown) => fail(networkErrorCode(error)));
       events.on("redirect", () => fail("redirect_not_allowed"));
+      // Electron can close the writable request before delivering its response.
+      // Only abort, not the request's close event, indicates cancellation.
+      events.on("abort", () => fail("network_unavailable"));
       events.on("response", (response: IncomingMessage) => {
+        let ended = false;
         // Attach before any onHeaders rejection can abort/destroy this response.
         response.on("error", () => fail("network_unavailable"));
         response.on("aborted", () => fail("network_unavailable"));
+        // The idle deadline is intentionally paused during a slow write. A
+        // closed stream must still release its request, even without "aborted".
+        response.on("close", () => {
+          if (!ended) fail("network_unavailable");
+        });
+        if (finished) return;
         const status = response.statusCode || 502;
         const headers = normalizedHeaders(response.headers);
         if (status >= 300 && status < 400) { fail("redirect_not_allowed"); return; }
+        // Headers are network activity even when the first body byte is delayed.
+        deadline();
         const chunks: Buffer[] = [];
         let size = 0;
         let sink = Promise.resolve();
@@ -112,15 +128,27 @@ function execute(
           } catch { fail("invalid_response"); }
         });
         response.on("end", () => {
+          ended = true;
           void sink.then(() => {
             if (finished) return;
             finished = true; cleanup();
-            resolve({ status, headers, body: new Uint8Array(Buffer.concat(chunks)) });
+            // Own exactly the bytes exposed to IPC. Streaming sinks have already
+            // consumed the response and must not allocate a body of that size.
+            const body = new Uint8Array(input.onChunk ? 0 : size);
+            let offset = 0;
+            for (const chunk of chunks) {
+              body.set(chunk, offset);
+              offset += chunk.byteLength;
+            }
+            resolve({ status, headers, body });
           }, () => fail("invalid_response"));
         });
       });
       if (input.body) {
-        request.write(Buffer.from(input.body));
+        // The broker owns the IPC clone until the request settles. Preserve the
+        // exact view bounds. Shared memory still needs an immutable snapshot.
+        const { buffer, byteOffset, byteLength } = input.body;
+        request.write(buffer instanceof ArrayBuffer ? Buffer.from(buffer, byteOffset, byteLength) : Buffer.from(input.body));
         // This reports bytes handed to the transport, not server acceptance.
         input.onUploadProgress?.(input.body.byteLength, input.body.byteLength);
       }

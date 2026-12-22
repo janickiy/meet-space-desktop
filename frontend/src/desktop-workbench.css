@@ -245,9 +245,6 @@
   line-height: 1.2;
   overflow-wrap: anywhere;
 }
-.workspace-page-title > span:first-child:not(:empty) + span {
-  display: none;
-}
 .desktop-workbench .workspace-main {
   min-height: 0;
   overflow: auto;

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -42,7 +43,12 @@ type client struct {
 	binding media.Binding
 	peerID  string
 }
+type permissionCounts struct {
+	granted, denied atomic.Uint64
+}
+
 type driver struct {
+	permissions        permissionCounts
 	mu                 sync.Mutex
 	encoder            *json.Encoder
 	manager            *sfu.Manager
@@ -79,7 +85,7 @@ func localIPv4() (net.IP, error) {
 	}
 	return nil, fmt.Errorf("local IPv4 interface unavailable")
 }
-func startTURN() (*turn.Server, config.TURNConfig, error) {
+func startTURN(counts *permissionCounts) (*turn.Server, config.TURNConfig, error) {
 	ip, err := localIPv4()
 	if err != nil {
 		return nil, config.TURNConfig{}, err
@@ -111,7 +117,15 @@ func startTURN() (*turn.Server, config.TURNConfig, error) {
 		},
 		PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: listener,
 			RelayAddressGenerator: &turn.RelayAddressGeneratorStatic{RelayAddress: ip, Address: "0.0.0.0"},
-			PermissionHandler:     func(_ net.Addr, peerIP net.IP) bool { return peerIP.IsLoopback() || peerIP.Equal(ip) },
+			// Count decisions, never record addresses or broaden the local allowlist.
+			PermissionHandler: func(_ net.Addr, peerIP net.IP) bool {
+				if peerIP.IsLoopback() || peerIP.Equal(ip) {
+					counts.granted.Add(1)
+					return true
+				}
+				counts.denied.Add(1)
+				return false
+			},
 		}},
 	})
 	if err != nil {
@@ -128,7 +142,8 @@ func (d *driver) snapshot() any {
 	}
 	return map[string]any{"rooms": s.Rooms, "peers": s.Peers, "tracks": s.Tracks, "subscriptions": s.Subscriptions,
 		"packets": s.Packets, "bytes": s.Bytes, "relayConnections": s.RelayConnections, "directConnections": s.DirectConnections,
-		"failures": s.Failures, "turnAllocations": allocations}
+		"failures": s.Failures, "turnAllocations": allocations,
+		"turnPermissionGranted": d.permissions.granted.Load(), "turnPermissionDenied": d.permissions.denied.Load()}
 }
 func (d *driver) handle(request command) (any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -230,7 +245,7 @@ func main() {
 	}
 	d := &driver{encoder: json.NewEncoder(os.Stdout), conferenceID: uuid.NewString(), clients: map[string]*client{}, maxPeers: *maxPeers}
 	if *relay {
-		server, cfg, err := startTURN()
+		server, cfg, err := startTURN(&d.permissions)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "local TURN setup failed")
 			os.Exit(1)

@@ -19,13 +19,17 @@ export function useSpeakingParticipants(
     useState<ReadonlyMap<string, number>>(nobodySpeaking);
   const monitor = useRef<AudioActivityMonitor | null>(null);
   useEffect(() => {
+    if (!enabled) {
+      setSpeaking(nobodySpeaking);
+      return;
+    }
     const current = new AudioActivityMonitor(setSpeaking);
     monitor.current = current;
     return () => {
       monitor.current = null;
       current.stop();
     };
-  }, []);
+  }, [enabled]);
   // Входной массив может меняться при каждой перерисовке; наблюдатель сравнивает
   // дорожки по ссылке: неизменённые источники не перепривязываются и не замеряются повторно.
   useEffect(() => {

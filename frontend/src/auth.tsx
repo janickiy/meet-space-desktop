@@ -1,5 +1,6 @@
-import { serviceOrigin } from "./platform/urls";
+import { desktopServerID, serviceOrigin } from "./platform/urls";
 import { isDesktopBuild } from "./platform/build";
+import { clearSessionCache } from "./sessionCache";
 import {
   Fragment,
   createContext,
@@ -23,6 +24,7 @@ import {
   markLogout,
   readSession,
   saveSession,
+  shouldRetryAccountLogout,
 } from "./utils";
 import type { Session } from "./utils";
 
@@ -85,7 +87,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       configureAuth(null);
       saveSession(null);
       void client.cancelQueries();
-      client.clear();
+      clearSessionCache(client);
       setSession(null);
       setUser(null);
       setLoading(false);
@@ -190,8 +192,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const expected = generation.current;
     const controller = new AbortController();
-    configureAuth(sessionRef.current?.token ?? null, (usedToken) =>
-      renewRef.current(usedToken),
+    configureAuth(
+      sessionRef.current?.token ?? null,
+      (usedToken) => renewRef.current(usedToken),
+      (usedToken) => {
+        if (
+          !controller.signal.aborted &&
+          !identityController.current &&
+          !renewalController.current &&
+          sessionRef.current?.token === usedToken
+        )
+          clear(true);
+      },
     );
     const start = async () => {
       if (!userRef.current) setLoading(true);
@@ -199,7 +211,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (loggedOut.current) {
         clear();
         // Retry an offline logout before ever attempting cookie restoration.
-        await api.logout(null, selectedAccountID()).catch(() => {});
+        if (shouldRetryAccountLogout())
+          await api.logout(null, selectedAccountID()).catch(() => {});
         return;
       }
       const cached = sessionRef.current;
@@ -254,7 +267,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const check = () => {
       if (!startupComplete.current) return;
       if (loggedOut.current) {
-        if (hasLogoutMarker())
+        if (shouldRetryAccountLogout())
           void api.logout(null, selectedAccountID()).catch(() => {});
         return;
       }
@@ -349,7 +362,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (generation.current !== expected) return false;
     await client.cancelQueries();
     if (generation.current !== expected) return false;
-    client.clear();
+    clearSessionCache(client);
     // A new identity fences retries belonging to the previous account.
     configureAuth(null);
     loggedOut.current = false;
@@ -399,18 +412,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   async function deleteAccount(password: string) {
+    const server = desktopServerID();
+    let expected = generation.current;
+    const checkSession = () => {
+      if (generation.current !== expected || desktopServerID() !== server)
+        throw new ApiError(
+          409,
+          "Сессия изменилась. Проверьте текущий аккаунт.",
+        );
+    };
     await api.deleteAccount(password);
-    // The deletion is already committed. A failed switch must never restore it.
-    try {
-      const remaining = await api.accounts();
-      if (remaining.items[0]) {
-        await switchAccount(remaining.items[0].id);
-        return;
-      }
-    } catch {
-      /* Logout also fences outstanding responses. */
+    checkSession();
+    // A failed switch must log out the deleted account, never a newer session.
+    const remaining = await api.accounts().catch(() => null);
+    checkSession();
+    const next = remaining?.items?.[0];
+    if (next) {
+      const switching = switchAccount(next.id);
+      expected = generation.current;
+      const switched = await switching.then(
+        () => true,
+        () => false,
+      );
+      checkSession();
+      if (switched) return;
     }
-    await logout();
+    const leaving = logout();
+    expected = generation.current;
+    await leaving;
+    checkSession();
     announceAccount(null);
   }
 
@@ -494,7 +524,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     renewalController.current?.abort();
     identityController.current?.abort();
     renewal.current = null;
-    markLogout();
+    markLogout(!!sessionRef.current?.user?.guestConferenceId);
     clear();
     // The tombstone survives a failed request and a browser restart.
     await api.logout(token, id).catch(() => {});

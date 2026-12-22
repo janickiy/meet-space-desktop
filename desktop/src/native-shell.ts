@@ -31,6 +31,7 @@ export class NativeShell {
     quit(): void;
     hide(): void;
     preferencesChanged(value: DesktopNativePreferences): void;
+    notificationDeliveryFailed?(): boolean;
     hostPlatform?: HostPlatform;
     startupProvider?: StartupProvider;
     trayMonitor?: TrayAvailabilityMonitor;
@@ -54,7 +55,7 @@ export class NativeShell {
       this.tray.on("click", () => this.open());
       this.tray.on("double-click", () => this.open());
       this.updateTray();
-    } catch { this.tray = null; }
+    } catch { this.releaseTray(); }
     // The Dock remains useful when a menu bar icon cannot be created.
     this.updateDock();
     if (this.tray) this.trayMonitor?.start((available) => {
@@ -96,8 +97,12 @@ export class NativeShell {
       if (this.hostPlatform.platform === "darwin" || (this.state.getPreferences().closeToTray && this.canHide())) this.hide();
       else this.options.quit();
     });
+    let placementPending = false;
     const place = () => {
-      if (window.isDestroyed() || window.isFullScreen()) return;
+      if (window.isDestroyed() || this.quitting) return;
+      // Fullscreen owns the bounds. Re-read the latest displays once it ends.
+      placementPending = window.isFullScreen();
+      if (placementPending) return;
       const maximized = window.isMaximized();
       const requested = { bounds: window.getNormalBounds(), maximized };
       const bounds = restoreWindowState(requested, screen.getAllDisplays().map(display => display.workArea), screen.getPrimaryDisplay().workArea).bounds;
@@ -107,14 +112,18 @@ export class NativeShell {
           window.setSize(bounds.width, bounds.height);
         return;
       }
-      if (JSON.stringify(bounds) === JSON.stringify(requested.bounds)) return;
+      if (bounds.x === requested.bounds.x && bounds.y === requested.bounds.y &&
+          bounds.width === requested.bounds.width && bounds.height === requested.bounds.height) return;
       if (maximized) window.unmaximize();
       window.setBounds(bounds);
       if (maximized) window.maximize();
     };
+    const placeAfterFullscreen = () => { if (placementPending) place(); };
+    window.on("leave-full-screen", placeAfterFullscreen);
     screen.on("display-removed", place);
     screen.on("display-metrics-changed", place);
     window.once("closed", () => {
+      window.removeListener("leave-full-screen", placeAfterFullscreen);
       screen.removeListener("display-removed", place);
       screen.removeListener("display-metrics-changed", place);
       if (this.geometryTimer) clearTimeout(this.geometryTimer);
@@ -122,17 +131,24 @@ export class NativeShell {
     });
     if (this.state.windowState()?.maximized) window.maximize();
   }
+  private startupStatus(): ReturnType<StartupProvider["status"]> {
+    if (this.hostPlatform.platform !== "win32")
+      return this.options.startupProvider?.status() ?? { supported: false, enabled: false, reason: "unpackaged" };
+    if (!this.hostPlatform.nativeFeatures.startup) return { supported: false, enabled: false };
+    try {
+      const login = app.getLoginItemSettings({ path: process.execPath, args: [] });
+      return { supported: true, enabled: login.openAtLogin === true && login.executableWillLaunchAtLogin === true };
+    } catch { return { supported: false, enabled: false, reason: "unavailable" }; }
+  }
   preferences(): DesktopNativePreferences {
-    const providerStartup = this.hostPlatform.platform !== "win32" ? this.options.startupProvider?.status() : undefined;
-    const startupSupported = providerStartup?.supported ?? this.hostPlatform.nativeFeatures.startup;
-    const startup = this.hostPlatform.platform === "win32" && startupSupported
-      ? app.getLoginItemSettings({ path: process.execPath, args: [] }) : null;
-    const startAtLogin = providerStartup?.enabled ?? (startup?.openAtLogin === true && startup.executableWillLaunchAtLogin === true);
+    const startup = this.startupStatus();
     const local = this.state.getPreferences();
     const trayAvailable = this.canHide();
     return { ...local, closeToTray: trayAvailable && local.closeToTray,
-      startAtLogin, startupSupported, startupReason: providerStartup?.reason ?? (this.hostPlatform.platform !== "win32" && !providerStartup ? "unpackaged" : undefined),
+      startAtLogin: startup.enabled, startupSupported: startup.supported, startupReason: startup.reason,
       notificationsSupported: Notification.isSupported(), trayAvailable,
+      ...(this.hostPlatform.platform === "darwin" && this.options.notificationDeliveryFailed?.()
+        ? { notificationDeliveryFailed: true } : {}),
       trayStatus: trayAvailable ? "available" : this.tray && this.trayMonitor && !this.trayChecked ? "checking" : "unavailable" };
   }
   updatePreferences(input: unknown): DesktopNativePreferences {
@@ -142,10 +158,14 @@ export class NativeShell {
     const patch = input as Partial<{closeToTray:boolean; nativeNotifications:boolean; startAtLogin:boolean}>;
     if (patch.closeToTray === true && !this.canHide()) throw new Error("tray_unavailable");
     if (patch.startAtLogin !== undefined) {
-      if (!this.preferences().startupSupported) throw new Error("startup_unavailable");
+      if (!this.startupStatus().supported) throw new Error("startup_unavailable");
       if (this.hostPlatform.platform !== "win32") this.options.startupProvider!.setEnabled(patch.startAtLogin);
-      else app.setLoginItemSettings({ openAtLogin: patch.startAtLogin, enabled: patch.startAtLogin, path: process.execPath, args: [] });
-      if (this.preferences().startAtLogin !== patch.startAtLogin) throw new Error("startup_unavailable");
+      else {
+        try { app.setLoginItemSettings({ openAtLogin: patch.startAtLogin, enabled: patch.startAtLogin, path: process.execPath, args: [] }); }
+        catch { throw new Error("startup_unavailable"); }
+      }
+      const updated = this.startupStatus();
+      if (!updated.supported || updated.enabled !== patch.startAtLogin) throw new Error("startup_unavailable");
     }
     const local = Object.fromEntries(Object.entries(patch).filter(([key]) => key !== "startAtLogin"));
     if (Object.keys(local).length) this.state.updatePreferences(local);
@@ -188,7 +208,7 @@ export class NativeShell {
     if (this.disposed) return;
     this.prepareQuit();
     this.disposed = true;
-    this.trayMonitor?.dispose(); this.tray?.destroy(); this.tray = null;
+    this.releaseTray();
     if (this.hostPlatform.platform === "darwin") {
       try { app.dock?.setMenu(Menu.buildFromTemplate([])); } catch { /* Quitting must continue if the native Dock is unavailable. */ }
     }
@@ -198,18 +218,34 @@ export class NativeShell {
     try { this.state.setWindow({ bounds: window.getNormalBounds(), maximized: window.isMinimized() ? this.maximized.get(window) === true : window.isMaximized() }); }
     catch { /* Geometry persistence failure must not prevent quit. */ }
   }
+  private releaseTray(): void {
+    const tray = this.tray;
+    this.tray = null;
+    this.trayMonitor?.dispose();
+    try { if (tray && !tray.isDestroyed()) tray.destroy(); }
+    catch { /* An unavailable native icon must not interrupt quit. */ }
+  }
   private updateTray(): void {
     this.updateDock();
-    if (!this.tray || this.tray.isDestroyed()) return;
-    this.tray.setToolTip(this.unread ? `MeetSpace — ${this.unread} новых уведомлений` : "MeetSpace");
-    this.tray.setContextMenu(Menu.buildFromTemplate(this.hostPlatform.platform === "darwin"
-      ? this.macOSMenu() : [
-      { label: "Открыть MeetSpace", click: () => this.show() },
-      { label: "Скрыть в трей", click: () => this.hide(),
-        enabled: this.canHide() && !!this.options.window()?.isVisible() },
-      { type: "separator" },
-      { label: "Выход из MeetSpace", click: () => this.options.quit() },
-    ]));
+    if (!this.tray) return;
+    try {
+      if (!this.tray.isDestroyed()) {
+        this.tray.setToolTip(this.unread ? `MeetSpace — ${this.unread} новых уведомлений` : "MeetSpace");
+        this.tray.setContextMenu(Menu.buildFromTemplate(this.hostPlatform.platform === "darwin"
+          ? this.macOSMenu() : [
+          { label: "Открыть MeetSpace", click: () => this.show() },
+          { label: "Скрыть в трей", click: () => this.hide(),
+            enabled: this.canHide() && !!this.options.window()?.isVisible() },
+          { type: "separator" },
+          { label: "Выход из MeetSpace", click: () => this.options.quit() },
+        ]));
+        return;
+      }
+    } catch { /* A broken menu is not a usable way to restore a hidden window. */ }
+    this.releaseTray();
+    if (this.quitting) return;
+    if (this.hiddenToTray && this.hostPlatform.platform !== "darwin") this.show();
+    this.options.preferencesChanged(this.preferences());
   }
   private macOSMenu() {
     return createMacOSDockMenu({ show: () => this.open(), hide: () => this.hide(),

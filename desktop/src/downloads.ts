@@ -3,7 +3,7 @@ import { open, readdir, rename, rm, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { mediaByteRange, validateAsset, type NativeAsset } from "./asset-policy";
 import type { MeetSpaceBroker, NativeAssetLease } from "./broker";
-import type { NativeTransport } from "./network/transport";
+import { firstHeader, type NativeTransport } from "./network/transport";
 import { APP_ORIGIN, DEV_ORIGIN } from "./security";
 
 export interface NativeAssetsOptions {
@@ -17,12 +17,9 @@ export interface NativeAssetsOptions {
   emit(event: { kind: "asset"; id: string; type: "progress"; received: number; total?: number }): void;
 }
 interface Input { id: string; token: string; asset: NativeAsset }
-interface Job { input: Input; cancelled: boolean; lease?: NativeAssetLease; partial?: string }
+interface Job { input: Input; cancelled: boolean; lease?: NativeAssetLease; authorizationId?: string }
 interface MediaEntry { job: Job; opaque: string; mimeType: string; expiresAt: number; timer: NodeJS.Timeout; requests: Map<string, () => void> }
 const MAX_SAVE = 2 * 1024 * 1024 * 1024;
-const head = (headers: Record<string, string | string[]>, name: string) => {
-  const value = headers[name]; return Array.isArray(value) ? value[0] ?? "" : value ?? "";
-};
 const failure = (error: unknown): Error => {
   const message = error instanceof Error ? error.message : "";
   return new Error(/^(asset_[a-z_]+|stale_request|stale_session|authentication_required|request_cancelled|tls_error|dns_error|network_timeout|network_unavailable|redirect_not_allowed|secure_storage_unavailable)$/.test(message) ? message : "asset_unavailable");
@@ -32,6 +29,8 @@ const failure = (error: unknown): Error => {
 export class NativeAssets {
   private jobs = new Map<string, Job>();
   private media = new Map<string, MediaEntry>();
+  // A cancelled job leaves the map immediately, but disk cleanup can still be in flight.
+  private transfers = new Set<Promise<void>>();
   private disposed = false;
   constructor(private readonly options: NativeAssetsOptions) {}
 
@@ -64,19 +63,27 @@ export class NativeAssets {
   }
   private async authorize(job: Job): Promise<NativeAssetLease> {
     this.check(job);
-    try { job.lease = await this.options.broker.authorizeAsset(job.input); }
-    catch (error) {
-      if (!(error instanceof Error) || error.message !== "asset_expired") throw error;
-      this.check(job); job.lease = await this.options.broker.authorizeAsset(job.input);
-    }
+    // The renderer ID can also be in use by an unrelated HTTP operation.
+    const input = { ...job.input, id: randomUUID() };
+    job.authorizationId = input.id;
+    try {
+      try { job.lease = await this.options.broker.authorizeAsset(input); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== "asset_expired") throw error;
+        this.check(job); job.lease = await this.options.broker.authorizeAsset(input);
+      }
+    } finally { job.authorizationId = undefined; }
     this.check(job); return job.lease;
   }
-  private async discard(job: Job): Promise<void> {
+  private discard(job: Job): void {
     job.cancelled = true;
-    if (this.jobs.get(job.input.id) === job) this.jobs.delete(job.input.id);
-    this.options.broker.cancel(job.input.id);
+    // A dismissed dialog may settle after the renderer has reused its ID.
+    // Only the current owner can cancel by ID. A lease is already scoped.
+    if (this.jobs.get(job.input.id) === job) {
+      this.jobs.delete(job.input.id);
+      if (job.authorizationId) this.options.broker.cancel(job.authorizationId);
+    }
     job.lease?.release();
-    if (job.partial) { const filename = job.partial; job.partial = undefined; await rm(filename, { force: true }).catch(() => {}); }
   }
   private touchMedia(entry: MediaEntry): void {
     clearTimeout(entry.timer);
@@ -90,7 +97,7 @@ export class NativeAssets {
     entry.timer.unref();
   }
   /** Stream into a private file with backpressure and strict count/length validation. */
-  private async transfer(job: Job, filename: string): Promise<{ size: number; mimeType: string }> {
+  private async transfer(job: Job, destination: string): Promise<void> {
     const maximum = MAX_SAVE;
     const tooLarge = "asset_too_large";
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -98,27 +105,33 @@ export class NativeAssets {
       const lease = job.lease ?? await this.authorize(job);
       if (lease.size !== undefined && lease.size > maximum) throw new Error(tooLarge);
       let handle: FileHandle | undefined, received = 0, declared: number | undefined, rejected: Error | undefined;
-      let mimeType = lease.mimeType;
+      const filename = path.join(path.dirname(destination), `.meetspace-${randomUUID()}.part`);
+      let ownsPartial = false;
       let lastProgress = 0;
       try {
-        handle = await open(filename, "wx", 0o600);
-        job.partial = filename;
+        try { handle = await open(filename, "wx", 0o600); }
+        catch { throw new Error("asset_disk_error"); }
+        ownsPartial = true;
+        this.check(job);
         await lease.request({
           onHeaders: (status, headers) => {
             if ([401, 403].includes(status)) { rejected = new Error("asset_expired"); throw rejected; }
             if (status !== 200) { rejected = new Error(status === 404 ? "asset_unavailable" : "asset_access_denied"); throw rejected; }
-            const length = head(headers, "content-length");
+            const length = firstHeader(headers, "content-length");
             if (length) {
               if (!/^\d+$/.test(length) || !Number.isSafeInteger(Number(length)) || Number(length) <= 0) { rejected = new Error("asset_unavailable"); throw rejected; }
               declared = Number(length);
               if (declared > maximum) { rejected = new Error(tooLarge); throw rejected; }
+              if (lease.size !== undefined && declared !== lease.size) { rejected = new Error("asset_unavailable"); throw rejected; }
             }
-            if (head(headers, "content-encoding") && head(headers, "content-encoding") !== "identity") { rejected = new Error("asset_unsupported"); throw rejected; }
+            const encoding = firstHeader(headers, "content-encoding");
+            if (encoding && encoding !== "identity") { rejected = new Error("asset_unsupported"); throw rejected; }
           },
           onChunk: async (bytes) => {
             this.check(job);
             received += bytes.length;
             if (received > maximum || (declared !== undefined && received > declared)) { rejected = new Error(tooLarge); throw rejected; }
+            if (lease.size !== undefined && received > lease.size) { rejected = new Error("asset_unavailable"); throw rejected; }
             try {
               let offset = 0;
               while (offset < bytes.length) {
@@ -139,11 +152,17 @@ export class NativeAssets {
         await handle.sync(); await handle.close(); handle = undefined;
         this.check(job);
         this.options.emit({ kind: "asset", id: job.input.id, type: "progress", received, total: received });
-        return { size: received, mimeType };
+        this.check(job);
+        try { await rename(filename, destination); } catch { throw new Error("asset_disk_error"); }
+        ownsPartial = false;
+        this.check(job);
+        return;
       } catch (error) {
         const problem = rejected ?? failure(error);
         await handle?.close().catch(() => {}); handle = undefined;
-        await rm(filename, { force: true }).catch(() => {}); job.partial = undefined;
+        // Only the writer that won exclusive creation may remove its file.
+        // Close before unlink so cancellation is also safe on Windows.
+        if (ownsPartial) await rm(filename, { force: true }).catch(() => { throw new Error("asset_disk_error"); });
         if (problem.message === "asset_expired" && attempt === 0) {
           lease.release(); job.lease = undefined;
           await this.authorize(job); continue;
@@ -161,14 +180,15 @@ export class NativeAssets {
       this.check(job);
       if (!destination) return { cancelled: true, saved: false };
       if (!path.isAbsolute(destination)) throw new Error("asset_disk_error");
-      const temporary = path.join(path.dirname(destination), `.meetspace-${randomUUID()}.part`);
-      await this.transfer(job, temporary);
+      if (this.transfers.size >= 4) throw new Error("asset_limit");
+      const transfer = this.transfer(job, destination);
+      this.transfers.add(transfer);
+      try { await transfer; }
+      finally { this.transfers.delete(transfer); }
       this.check(job);
-      try { await rename(temporary, destination); } catch { throw new Error("asset_disk_error"); }
-      job.partial = undefined;
       return { cancelled: false, saved: true };
     } catch (error) { throw failure(error); }
-    finally { await this.discard(job); }
+    finally { this.discard(job); }
   }
   async open(input: unknown): Promise<{ id: string; url: string; mimeType: string }> {
     const job = this.begin(input);
@@ -186,7 +206,7 @@ export class NativeAssets {
       this.touchMedia(entry);
       job.lease!.signal.addEventListener("abort", () => this.close(job.input.id), { once: true });
       return { id: job.input.id, url: `app://meetspace/native-media/${opaque}`, mimeType: lease.mimeType };
-    } catch (error) { await this.discard(job); throw failure(error); }
+    } catch (error) { this.discard(job); throw failure(error); }
   }
   close(id: unknown): void {
     if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new Error("invalid_request");
@@ -197,7 +217,7 @@ export class NativeAssets {
       }
     }
     const job = this.jobs.get(id);
-    if (job) void this.discard(job);
+    if (job) this.discard(job);
   }
   cancel(id: unknown): void { this.close(id); }
   reset(): void { for (const id of [...this.jobs.keys()]) this.close(id); }
@@ -211,7 +231,8 @@ export class NativeAssets {
       clearTimeout(entry.timer);
       for (const abort of [...entry.requests.values()]) abort();
     }
-    await Promise.all([...this.jobs.values()].map(job => this.discard(job)));
+    for (const job of [...this.jobs.values()]) this.discard(job);
+    await Promise.allSettled(this.transfers);
   }
   async handleMedia(request: Request): Promise<Response | null> {
     let url: URL;
@@ -279,21 +300,21 @@ export class NativeAssets {
           if (ended) throw new Error("request_cancelled");
           this.check(entry.job); proof!.check();
           if (status !== (rangeHeader ? 206 : 200)) throw new Error("asset_access_denied");
-          const count = head(incoming, "content-length");
+          const count = firstHeader(incoming, "content-length");
           if (!/^\d+$/.test(count) || !Number.isSafeInteger(Number(count)) || Number(count) <= 0) throw new Error("asset_unavailable");
           length = Number(count);
-          const encoding = head(incoming, "content-encoding");
-          const mime = head(incoming, "content-type").split(";", 1)[0].trim().toLowerCase();
+          const encoding = firstHeader(incoming, "content-encoding");
+          const mime = firstHeader(incoming, "content-type").split(";", 1)[0].trim().toLowerCase();
           if ((encoding && encoding !== "identity") || (mime !== entry.mimeType && mime !== "application/octet-stream")) throw new Error("asset_unsupported");
           let total = length, contentRange: string | undefined;
           if (rangeHeader) {
-            contentRange = head(incoming, "content-range");
+            contentRange = firstHeader(incoming, "content-range");
             const parsed = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange);
             if (!parsed || parsed.slice(1).some(value => !Number.isSafeInteger(Number(value)))) throw new Error("asset_unavailable");
             const start = Number(parsed[1]), end = Number(parsed[2]); total = Number(parsed[3]);
             const expected = mediaByteRange(rangeHeader, total);
             if (!expected || start !== expected.start || end !== expected.end || length !== end - start + 1) throw new Error("asset_unavailable");
-          } else if (head(incoming, "content-range")) throw new Error("asset_unavailable");
+          } else if (firstHeader(incoming, "content-range")) throw new Error("asset_unavailable");
           if (proof!.size !== undefined && total !== proof!.size) throw new Error("asset_unavailable");
           const responseHeaders = { ...headers, "Content-Type": entry.mimeType, "Accept-Ranges": "bytes", "Content-Length": String(length),
             ...(contentRange ? { "Content-Range": contentRange } : {}) };
@@ -317,7 +338,8 @@ export class NativeAssets {
       return await ready;
     } catch {
       detach(); proof?.release();
-      if (!cancelled && !request.signal.aborted) this.close(entry.job.input.id);
+      if (!cancelled && !request.signal.aborted && this.media.get(entry.opaque) === entry)
+        this.close(entry.job.input.id);
       return denied();
     }
   }

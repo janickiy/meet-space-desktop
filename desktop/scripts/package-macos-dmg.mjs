@@ -127,6 +127,7 @@ export async function packageMacDmg(args) {
       sourceDirty: receipt.provenance.sourceDirty, sourceDateEpoch: epoch, file: identity.filename, size: bytes.length, sha256: digest(bytes),
       ...verification, app: receipt.app, appId: receipt.appId, binaries: receipt.binaries,
       signing: args.release ? "verified-developer-id" : "disabled", notarization: args.release ? "accepted-stapled" : "not-performed",
+      appSigning: args.release ? "verified-developer-id" : receipt.signing,
       ...(args.release ? { signature, notarizedApp, notarizedDmg } : {}),
       distributionReady: false, published: false, nativeRuntimeAcceptance: "not-performed", automaticUpdates: false,
       reproducibility: "Frozen dependencies, exact source bytes and SOURCE_DATE_EPOCH; DMG/signing/notarization bytes are not promised reproducible",

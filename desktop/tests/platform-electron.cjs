@@ -160,12 +160,27 @@ const watchdog = setTimeout(() => { report.stage = stage; report.failure = "time
     const servers = await call("listServers");
     await call("selectServer", servers.items.find(item => item.origin === fixture.api.origin).id);
     assert.equal(servers.storageAvailable, runtime.host.secureStorage.available);
+    stage = "document-authority";
+    await js("history.replaceState(null, '', '/assets/fixture.js')");
+    await assert.rejects(call("getRuntimeInfo"), /Operation is not allowed/);
+    await js("history.replaceState(null, '', '/app?view=fixture')");
+    assert.equal((await call("getRuntimeInfo")).platform, process.platform);
+    await denied("setNotificationContext", [{ token: null, route: "/unused/../app", soundEnabled: false }], "invalid_request");
+    await call("setNotificationContext", { token: null, route: "/app?view=fixture", soundEnabled: false });
+    await js("history.replaceState(null, '', '/')");
+    report.checks.documentAuthority = "PASS";
+
     stage = "external-link-authority";
     for (const url of ["https://off-origin.invalid/", "javascript:alert(1)", "file:///tmp/platform-test", "data:text/plain,fixture", fixture.api.origin.replace("https://", "https://user:password@") + "/app", { url: fixture.api.origin, command: "ignored" }]) await assert.rejects(call("openExternal", url));
     assert.equal(externalCalls.length, 0, "rejected links never reach the OS");
     await call("openExternal", fixture.api.origin + "/app");
     assert.deepEqual(externalCalls, [[fixture.api.origin + "/app"]]);
     report.checks.externalLinkAuthority = "PASS";
+    stage = "external-failure-privacy";
+    shell.openExternal = async (url) => { throw new Error("os-handler-fixture " + url); };
+    await assert.rejects(call("openExternal", fixture.api.origin + "/app?ref=private-link-fixture"),
+      error => /Could not open link/.test(error.message) && !/private-link-fixture|os-handler-fixture/.test(error.message));
+    report.checks.externalFailurePrivacy = "PASS";
 
     stage = "asset-input-authority";
     const malformed = [

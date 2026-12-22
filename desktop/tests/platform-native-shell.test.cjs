@@ -10,8 +10,8 @@ const { EventEmitter } = require("node:events");
 const { createHostPlatform } = require("../dist/platform");
 const { createMacOSAutostart } = require("../dist/platform/macos-autostart");
 
-function fixture(platform, env = {}, { savedCloseToTray = true, trayFails = false, trayAvailable = false,
-  emptyImage = false, dockFails = false, packaged = true, appPath = path.join(__dirname, ".."), startupProvider } = {}) {
+function fixture(platform, env = {}, { savedCloseToTray = true, trayFails = false, trayAvailable = false, trayMenuFails = false,
+  emptyImage = false, dockFails = false, packaged = true, appPath = path.join(__dirname, ".."), startupProvider, notificationDeliveryFailed, execPath = process.execPath } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "meetspace-platform-shell-"));
   const saved = { bounds: { x: 120, y: 130, width: 1000, height: 700 }, maximized: false };
   fs.writeFileSync(path.join(directory, "desktop-state.json"), JSON.stringify({ version: 1, window: saved,
@@ -38,7 +38,7 @@ function fixture(platform, env = {}, { savedCloseToTray = true, trayFails = fals
     isDestroyed() { return this.dead; }
     destroy() { this.dead = true; }
     setToolTip() {}
-    setContextMenu(menu) { this.menu = menu; }
+    setContextMenu(menu) { if (trayMenuFails) throw new Error("tray menu unavailable"); this.menu = menu; }
   }
   const electron = {
     app: { getPath: () => directory, getAppPath: () => appPath, isPackaged: packaged,
@@ -53,17 +53,34 @@ function fixture(platform, env = {}, { savedCloseToTray = true, trayFails = fals
   const filename = path.resolve(__dirname, "../dist/native-shell.js"), moduleValue = { exports: {} };
   const requireLocal = Module.createRequire(filename);
   vm.runInNewContext(fs.readFileSync(filename, "utf8"), { exports: moduleValue.exports, module: moduleValue, __dirname: path.dirname(filename),
-    require: name => name === "electron" ? electron : requireLocal(name), process, Buffer, setTimeout, clearTimeout }, { filename });
+    require: name => name === "electron" ? electron : requireLocal(name),
+    process: { platform, arch: "x64", env, execPath }, Buffer, setTimeout, clearTimeout }, { filename });
   const shell = new moduleValue.exports.NativeShell({ window: () => window, quit: () => calls.quit++, hide: () => calls.hide++,
-    preferencesChanged(value) { calls.preferences.push(value); }, trayMonitor, startupProvider,
+    preferencesChanged(value) { calls.preferences.push(value); }, trayMonitor, startupProvider, notificationDeliveryFailed,
     hostPlatform: createHostPlatform({ platform, arch: "x64", osRelease: "6.8.0", packaged, env }) });
-  return { shell, window, screen, calls, saved,
+  return { shell, window, screen, calls, saved, app: electron.app,
     setTrayAvailable(value) { trayAvailable = value; trayChanged?.(value); },
     moveTo(bounds) { normalBounds = { ...bounds }; },
     close() { let prevented = false; window.emit("close", { preventDefault() { prevented = true; } }); return prevented; },
     dispose() { shell.dispose(); destroyed = true; window.emit("closed"); fs.rmSync(directory, { recursive: true, force: true }); },
   };
 }
+
+test("macOS surfaces a failed OS banner independently of support and user preference", () => {
+  for (const platform of ["darwin", "win32", "linux"]) {
+    let failed = true;
+    const value = fixture(platform, {}, { notificationDeliveryFailed: () => failed });
+    try {
+      const state = value.shell.preferences();
+      assert.equal(state.nativeNotifications, true);
+      assert.equal(state.notificationsSupported, true);
+      assert.equal(state.notificationDeliveryFailed, platform === "darwin" ? true : undefined);
+      assert.throws(() => value.shell.updatePreferences({ notificationDeliveryFailed: false }), /invalid_request/);
+      failed = false;
+      assert.equal(value.shell.preferences().notificationDeliveryFailed, undefined);
+    } finally { value.dispose(); }
+  }
+});
 
 test("Linux cannot disappear into a constructed but unverified tray, including a saved preference", () => {
   for (const trayFails of [false, true]) {
@@ -389,4 +406,167 @@ test("Windows and Linux never call macOS Dock APIs", () => {
     assert.deepEqual(value.calls.dockBadges, []);
     assert.deepEqual(value.calls.dockMenus, []);
   }
+});
+
+for (const platform of ["win32", "linux", "darwin"]) {
+  test(`${platform} display changes only reposition a maximized window if its bounds need adjustment`, () => {
+    const value = fixture(platform, { XDG_SESSION_TYPE: "x11" });
+    try {
+      value.shell.configureWindow(value.window);
+      value.window.maximize();
+      let restores = 0;
+      const unmaximize = value.window.unmaximize;
+      value.window.unmaximize = () => { restores++; unmaximize(); };
+      value.screen.emit("display-metrics-changed");
+      value.screen.emit("display-removed");
+      assert.equal(value.calls.bounds.length, 0);
+      assert.equal(restores, 0);
+      value.moveTo({ x: -2500, y: 100, width: 1000, height: 700 });
+      value.screen.emit("display-removed");
+      assert.equal(value.calls.bounds.length, 1);
+      assert.equal(restores, 1);
+      assert.equal(value.window.isMaximized(), true);
+    } finally { value.dispose(); }
+  });
+}
+
+test("tray menu initialization failure releases the partially created native icon", () => {
+  const value = fixture("win32", {}, { trayMenuFails: true });
+  try {
+    assert.equal(value.shell.preferences().trayAvailable, false);
+    assert.equal(value.calls.tray.isDestroyed(), true);
+  } finally { value.dispose(); }
+});
+
+test("loss of the tray while hidden keeps the window reachable and the quit action usable", () => {
+  for (const platform of ["linux", "win32"]) {
+    const value = fixture(platform, {}, { trayAvailable: true });
+    try {
+      value.shell.configureWindow(value.window);
+      value.shell.hide();
+      assert.equal(value.window.isVisible(), false);
+      value.calls.tray.setContextMenu = () => { throw new Error("tray menu unavailable"); };
+      value.shell.setUnread(1);
+      assert.equal(value.window.isVisible(), true);
+      assert.equal(value.calls.tray.isDestroyed(), true);
+      assert.equal(value.shell.preferences().closeToTray, false);
+      assert.equal(value.calls.preferences.at(-1).trayAvailable, false);
+      value.close();
+      assert.equal(value.calls.quit, 1);
+    } finally { value.dispose(); }
+  }
+});
+
+test("a tray teardown error cannot interrupt application cleanup", () => {
+  const value = fixture("win32");
+  value.calls.tray.destroy = () => { throw new Error("tray detached"); };
+  try { value.shell.dispose(); } finally { value.dispose(); }
+});
+
+test("an unavailable Windows login settings API does not prevent startup or unrelated settings changes", () => {
+  const value = fixture("win32");
+  try {
+    const read = value.app.getLoginItemSettings;
+    value.app.getLoginItemSettings = () => { throw new Error("native details"); };
+    const settings = value.shell.preferences();
+    assert.equal(settings.startupSupported, false);
+    assert.equal(settings.startupReason, "unavailable");
+    assert.equal(settings.startAtLogin, false);
+    assert.equal(value.shell.updatePreferences({ nativeNotifications: false }).nativeNotifications, false);
+    assert.throws(() => value.shell.updatePreferences({ startAtLogin: true }), /^Error: startup_unavailable$/);
+    assert.equal(value.calls.loginSet.length, 0);
+    value.app.getLoginItemSettings = read;
+    assert.equal(value.shell.updatePreferences({ startAtLogin: true }).startAtLogin, true);
+  } finally { value.dispose(); }
+});
+
+test("Windows login settings report write and verification failures without leaking native details", () => {
+  const value = fixture("win32");
+  try {
+    value.app.setLoginItemSettings = () => { throw new Error("native details"); };
+    assert.throws(() => value.shell.updatePreferences({ startAtLogin: true }), /^Error: startup_unavailable$/);
+    value.app.setLoginItemSettings = () => {
+      value.app.getLoginItemSettings = () => { throw new Error("readback unavailable"); };
+    };
+    assert.throws(() => value.shell.updatePreferences({ startAtLogin: false }), /^Error: startup_unavailable$/);
+  } finally { value.dispose(); }
+});
+
+for (const [platform, session] of [["win32", ""], ["darwin", ""], ["linux", "x11"], ["linux", "wayland"]]) {
+  test(`${session || platform} reapplies pending display changes once after fullscreen`, () => {
+    const value = fixture(platform, { XDG_SESSION_TYPE: session });
+    try {
+      const { window, screen, calls } = value;
+      const minimum = [];
+      window.setMinimumSize = (width, height) => minimum.push([width, height]);
+      value.shell.configureWindow(window);
+      value.moveTo({ x: -1450, y: 30, width: 1200, height: 780 });
+      window.isFullScreen = () => true;
+      screen.emit("display-removed");
+      const workArea = { x: 0, y: 0, width: 800, height: 500 };
+      screen.getPrimaryDisplay = () => ({ workArea, scaleFactor: 2 });
+      screen.getAllDisplays = () => [screen.getPrimaryDisplay()];
+      screen.emit("display-metrics-changed");
+      assert.deepEqual(minimum, []);
+      assert.deepEqual(calls.bounds, []);
+      assert.deepEqual(calls.sizes, []);
+      window.isFullScreen = () => false;
+      window.emit("leave-full-screen");
+      window.emit("leave-full-screen");
+      assert.deepEqual(minimum, [[800, 500]]);
+      assert.deepEqual(calls.bounds, session === "wayland" ? [] : [workArea]);
+      assert.deepEqual(calls.sizes, session === "wayland" ? [{ width: 800, height: 500 }] : []);
+    } finally { value.dispose(); }
+    assert.equal(value.window.listenerCount("leave-full-screen"), 0);
+    assert.deepEqual(value.screen.eventNames(), []);
+  });
+}
+
+test("Windows login opt-in round-trips the Unicode executable unchanged and respects OS disable", () => {
+  const execPath = String.raw`C:\Users\Пользователь 田\Мои программы\MeetSpace\MeetSpace.exe`;
+  const value = fixture("win32", {}, { execPath });
+  try {
+    const read = value.app.getLoginItemSettings;
+    const queries = [];
+    let blocked = false;
+    value.app.getLoginItemSettings = options => {
+      queries.push(options);
+      return { ...read(), ...(blocked ? { executableWillLaunchAtLogin: false } : {}) };
+    };
+    assert.equal(value.shell.preferences().startAtLogin, false);
+    assert.deepEqual(value.calls.loginSet, []);
+    assert.equal(value.shell.updatePreferences({ startAtLogin: true }).startAtLogin, true);
+    blocked = true;
+    assert.equal(value.shell.preferences().startAtLogin, false);
+    assert.equal(value.calls.loginSet.length, 1, "readback must not re-enable a disabled login item");
+    assert.equal(value.shell.updatePreferences({ startAtLogin: false }).startAtLogin, false);
+    assert.deepEqual(JSON.parse(JSON.stringify(value.calls.loginSet)), [true, false].map(enabled =>
+      ({ openAtLogin: enabled, enabled, path: execPath, args: [] })));
+    assert.ok(queries.length > 0 && queries.every(item => item.path === execPath && item.args.length === 0));
+  } finally { value.dispose(); }
+});
+
+test("Windows retains DIP bounds inside the usable monitor area at 100–200% scaling", () => {
+  const value = fixture("win32");
+  try {
+    const { screen, window } = value;
+    value.shell.configureWindow(window);
+    const primary = screen.getPrimaryDisplay();
+    for (const scaleFactor of [1, 1.25, 1.5, 1.75, 2]) {
+      const width = Math.floor(1600 / scaleFactor);
+      const height = Math.floor(1000 / scaleFactor);
+      const workArea = { x: -width, y: -60, width, height };
+      screen.getPrimaryDisplay = () => primary;
+      screen.getAllDisplays = () => [primary, { workArea, scaleFactor }];
+      value.moveTo({ x: workArea.x - 60, y: -100, width: 1200, height: 800 });
+      screen.emit("display-metrics-changed");
+      assert.deepEqual(window.getNormalBounds(), { x: workArea.x, y: workArea.y,
+        width: Math.min(width, 1200), height: Math.min(height, 800) });
+      screen.getPrimaryDisplay = () => ({ workArea, scaleFactor });
+      screen.getAllDisplays = () => [screen.getPrimaryDisplay()];
+      const { minWidth, minHeight } = value.shell.windowOptions();
+      assert.equal(minWidth, Math.min(900, width));
+      assert.equal(minHeight, Math.min(640, height));
+    }
+  } finally { value.dispose(); }
 });

@@ -26,7 +26,6 @@ import {
   DEV_ORIGIN,
   contentSecurityPolicy,
   isAllowedExternalUrl,
-  isAllowedRoute,
   isAllowedNavigation,
   isAppUrl,
   isSupportedWindows,
@@ -38,7 +37,7 @@ import { serveAppRequest } from "./protocol";
 import { MeetSpaceBroker } from "./broker";
 import type { DesktopBrokerOptions } from "./broker";
 import { createElectronTransport } from "./network/transport";
-import type { DesktopRuntimeInfo } from "./shared/contracts";
+import type { DesktopRuntimeInfo, DesktopTransportEvent } from "./shared/contracts";
 import { MediaPermissions } from "./media-permissions";
 import { NativeShell } from "./native-shell";
 import { NativeNotifications } from "./native-notifications";
@@ -92,9 +91,20 @@ let quitPrepared = false;
 let openingWindow: Promise<BrowserWindow> | null = null;
 let macMediaAccess: Pick<MacOSMediaAccess, "check" | "ensure"> = new MacOSMediaAccess(systemPreferences);
 let macScreenAccess: Pick<MacOSScreenAccess, "canSelect"> = new MacOSScreenAccess(systemPreferences);
+function liveMainContents() {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() &&
+    isAllowedNavigation(mainWindow.webContents.getURL(), development))
+    return mainWindow.webContents;
+}
+function sendTransport(event: DesktopTransportEvent): void {
+  liveMainContents()?.send("meetspace:transport", event);
+}
+
 const mediaPermissions = new MediaPermissions({
-  owner: () => mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()
-    ? { contents: mainWindow.webContents, frame: mainWindow.webContents.mainFrame } : null,
+  owner: () => {
+    const contents = liveMainContents();
+    return contents ? { contents, frame: contents.mainFrame } : null;
+  },
   development,
   platform: process.platform,
   mediaAccess: process.platform === "darwin" ? {
@@ -105,10 +115,7 @@ const mediaPermissions = new MediaPermissions({
     electronVersion: process.versions.electron, chromiumVersion: process.versions.chrome,
     env: process.env, ozonePlatform: app.commandLine.getSwitchValue("ozone-platform") }),
   getSources: (thumbnails) => desktopCapturer.getSources({ types: ["screen", "window"], thumbnailSize: thumbnails ? { width: 240, height: 135 } : { width: 0, height: 0 }, fetchWindowIcons: false }),
-  emit: (event) => {
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed())
-      mainWindow.webContents.send("meetspace:display-capture", event);
-  },
+  emit: event => liveMainContents()?.send("meetspace:display-capture", event),
 });
 
 // Only fixed messages cross IPC. Native failures may contain URLs, cookies or tokens.
@@ -192,10 +199,11 @@ function queueDeepLink(value: unknown): void {
 }
 
 function flushRoute(): void {
-  if (pendingRoute && routeReady && mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("meetspace:route", pendingRoute);
-    pendingRoute = null;
-  }
+  if (!pendingRoute || !routeReady) return;
+  const contents = liveMainContents();
+  if (!contents) return;
+  contents.send("meetspace:route", pendingRoute);
+  pendingRoute = null;
 }
 
 function requestQuit(): void { if (!quitting) app.quit(); }
@@ -226,11 +234,9 @@ function notificationContext(input: unknown): void {
     Object.keys(input).length !== 3 || Object.keys(input).some(key => !["token", "route", "soundEnabled"].includes(key)))
     throw new Error("invalid_request");
   const value = input as { token: unknown; route: unknown; soundEnabled: unknown };
-  if (typeof value.route !== "string" || value.route.length > 2048 || !value.route.startsWith("/") ||
-    value.route.startsWith("//") || /[\u0000-\u0020\u007f\\]/.test(value.route) || typeof value.soundEnabled !== "boolean")
+  if (typeof value.route !== "string" || !value.route.startsWith("/") || value.route.includes("#") ||
+    !isAllowedNavigation(APP_ORIGIN + value.route) || typeof value.soundEnabled !== "boolean")
     throw new Error("invalid_request");
-  const route = new URL(value.route, APP_ORIGIN);
-  if (route.hash || !isAllowedRoute(route.pathname)) throw new Error("invalid_request");
   if (value.token === null) { notifications?.setContext(null); return; }
   broker!.nativeIdentity(value.token);
   notifications?.setContext({ route: value.route, soundEnabled: value.soundEnabled });
@@ -247,7 +253,18 @@ function requireSender(
 }
 
 function installIpc(): void {
-  ipcMain.handle(
+  // Process-scoped handlers survive reloads and macOS window reopen. Keep them
+  // through before-quit so the renderer can send media.leave during shutdown.
+  const channels = new Set<string>();
+  const handle = (channel: string, handler: Parameters<typeof ipcMain.handle>[1]) => {
+    ipcMain.handle(channel, handler);
+    channels.add(channel);
+  };
+  app.once("will-quit", () => {
+    for (const channel of channels) ipcMain.removeHandler(channel);
+    channels.clear();
+  });
+  handle(
     "meetspace:runtime",
     (event, ...args: unknown[]): DesktopRuntimeInfo => {
       requireSender(event, args, 0);
@@ -269,15 +286,18 @@ function installIpc(): void {
       };
     },
   );
-  ipcMain.handle("meetspace:external", async (event, ...args: unknown[]) => {
+  handle("meetspace:external", async (event, ...args: unknown[]) => {
     requireSender(event, args, 1);
     const selected = broker?.serversState();
     const origin = selected?.items.find((profile) => profile.id === selected.selectedId)?.origin;
     if (!isAllowedExternalUrl(args[0], origin)) throw new Error("Link is not allowed");
-    await shell.openExternal(args[0]);
+    // Electron logs rejected IPC handlers and forwards the error to the page.
+    // The OS handler may include the full invitation URL in its diagnostic.
+    try { await shell.openExternal(args[0]); }
+    catch { throw new Error("Could not open link"); }
   });
   for (const action of ["minimize", "maximize", "close"] as const) {
-    ipcMain.handle(`meetspace:${action}`, (event, ...args: unknown[]) => {
+    handle(`meetspace:${action}`, (event, ...args: unknown[]) => {
       const window = requireSender(event, args, 0);
       if (action === "minimize") window.minimize();
       if (action === "maximize")
@@ -285,11 +305,11 @@ function installIpc(): void {
       if (action === "close") window.close();
     });
   }
-  ipcMain.handle("meetspace:quit", (event, ...args: unknown[]) => {
+  handle("meetspace:quit", (event, ...args: unknown[]) => {
     requireSender(event, args, 0);
     requestQuit();
   });
-  ipcMain.handle("meetspace:route-ready", (event, ...args: unknown[]) => {
+  handle("meetspace:route-ready", (event, ...args: unknown[]) => {
     requireSender(event, args, 0);
     routeReady = true;
     flushRoute();
@@ -325,7 +345,7 @@ function installIpc(): void {
     ["update:install", 0, () => updates!.install()],
   ];
   for (const [channel, count, operation] of endpoints)
-    ipcMain.handle(`meetspace:${channel}`, async (event, ...args: unknown[]) => {
+    handle(`meetspace:${channel}`, async (event, ...args: unknown[]) => {
       requireSender(event, args, count);
       try { return { ok: true, value: await operation(...args) }; }
       catch (error) { return { ok: false, error: safeTransportError(error) }; }
@@ -406,25 +426,24 @@ export async function createFoundationWindow(
   nativeShell?.configureWindow(window);
   window.on("focus", () => notifications?.refreshFocus());
   routeReady = false;
+  const resetRendererConnections = () => {
+    assets?.reset();
+    notifications?.setContext(null);
+    broker?.resetConnections();
+    void sshInstaller?.invoke("detach").catch(() => {});
+  };
   window.webContents.on("did-start-navigation", (details) => {
     if (details.isMainFrame) mediaPermissions.cancel();
-    // pushState/replaceState keep the same renderer and its live account streams.
-    // Only replacing the main document invalidates its pending IPC operations.
+    // pushState and replaceState keep the current renderer subscriptions alive.
     if (details.isMainFrame && !details.isSameDocument) {
       routeReady = false;
-      assets?.reset();
-      notifications?.setContext(null);
-      broker?.resetConnections();
-      void sshInstaller?.invoke("detach").catch(() => {});
+      resetRendererConnections();
     }
   });
   window.webContents.on("render-process-gone", () => {
     routeReady = false;
     mediaPermissions.cancel();
-    assets?.reset();
-    notifications?.setContext(null);
-    broker?.resetConnections();
-    void sshInstaller?.invoke("detach").catch(() => {});
+    resetRendererConnections();
   });
   window.webContents.on("will-attach-webview", (event) =>
     event.preventDefault(),
@@ -440,10 +459,7 @@ export async function createFoundationWindow(
     mediaPermissions.cancel();
     if (mainWindow === window) mainWindow = null;
     routeReady = false;
-    assets?.reset();
-    notifications?.setContext(null);
-    broker?.resetConnections();
-    void sshInstaller?.invoke("detach").catch(() => {});
+    resetRendererConnections();
   });
   const showInitially = () => {
     if (show && !quitting && mainWindow === window && !window.isDestroyed() &&
@@ -500,7 +516,10 @@ export async function startApp(
   const acceptance = identity.releaseMode === "test"
     ? (require("./acceptance") as typeof import("./acceptance")).prepareWindowsAcceptance(identity) : null;
   if (!app.requestSingleInstanceLock()) {
-    app.quit();
+    // On Windows a queued quit can still start Chromium against the primary
+    // instance's GPU cache. This secondary owns no windows or services yet.
+    if (process.platform === "win32") app.exit(0);
+    else app.quit();
     return null;
   }
   app.setAppUserModelId(identity.appId);
@@ -536,8 +555,7 @@ export async function startApp(
     navigate: (route) => { if (quitting) return; pendingRoute = route; reopenMainWindow(); },
     onUnread: (count) => nativeShell?.setUnread(count),
     onSound: (identity, id) => {
-      if (!quitting && mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed())
-        mainWindow.webContents.send("meetspace:transport", { kind: "notification-sound", ...identity, id });
+      if (!quitting) sendTransport({ kind: "notification-sound", ...identity, id });
     },
   });
   const overrides = !app.isPackaged ? options.brokerOptions : undefined;
@@ -552,10 +570,7 @@ export async function startApp(
     onNotificationPreferences: (value) => notifications?.setPreferences(value),
     onNotificationUnread: (count) => notifications?.setUnreadCount(count),
     cipher: credentialStore,
-    emit: (event) => {
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed())
-        mainWindow.webContents.send("meetspace:transport", event);
-    },
+    emit: sendTransport,
   });
   await broker.initialize();
   sshInstaller = new SshInstallerController({
@@ -564,8 +579,7 @@ export async function startApp(
   });
   await sshInstaller.load();
   const emitUpdate = (state: ReturnType<NativeUpdates["state"]>) => {
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed())
-      mainWindow.webContents.send("meetspace:transport", { kind: "update", state });
+    sendTransport({ kind: "update", state });
   };
   updates = process.platform === "darwin" ? new MacOSUpdates({ trust: identity.trust, packaged: app.isPackaged,
     platform: process.platform, arch: process.arch, currentVersion: app.getVersion(), emit: emitUpdate })
@@ -581,10 +595,7 @@ export async function startApp(
         buttonLabel: "Сохранить", properties: ["showOverwriteConfirmation", "createDirectory"] });
       return result.canceled || quitting ? null : result.filePath ?? null;
     },
-    emit: (event) => {
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed())
-        mainWindow.webContents.send("meetspace:transport", event);
-    },
+    emit: sendTransport,
   });
   try { await assets.initialize(); }
   catch { await assets.dispose(); assets = null; }
@@ -594,6 +605,7 @@ export async function startApp(
       : process.platform === "darwin" ? createMacOSAutostart({ platform: process.platform, packaged: app.isPackaged,
         appId: identity.appId, execPath: process.execPath, homeDir: app.getPath("home"),
         appPath: app.getAppPath(), bridge: app }) : undefined,
+    notificationDeliveryFailed: () => notifications?.deliveryFailed === true,
     hide: () => mediaPermissions.cancel(), preferencesChanged: (value) => {
       notifications?.setEnabled(value.nativeNotifications);
       const hideItem = Menu.getApplicationMenu()?.getMenuItemById("meetspace-hide-to-tray");
@@ -608,8 +620,7 @@ export async function startApp(
     nativeShell?.prepareQuit();
     mediaPermissions.cancel();
     assets?.reset();
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed())
-      mainWindow.webContents.send("meetspace:transport", { kind: "lifecycle", type: "quit" });
+    sendTransport({ kind: "lifecycle", type: "quit" });
     // Give the shared client a short turn to stop capture and send media.leave before closing native sockets.
     setTimeout(() => {
       broker?.dispose();
@@ -626,8 +637,7 @@ export async function startApp(
   const powerChanged = (type: "suspend" | "resume") => {
     mediaPermissions.cancel();
     assets?.reset();
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed())
-      mainWindow.webContents.send("meetspace:transport", { kind: "lifecycle", type });
+    sendTransport({ kind: "lifecycle", type });
     broker?.resetConnections(true);
   };
   powerMonitor.on("suspend", () => powerChanged("suspend"));
@@ -637,9 +647,6 @@ export async function startApp(
     quit: requestQuit, close: () => mainWindow?.close(),
     trayAvailable: nativeShell.preferences().trayAvailable,
   })));
-  // Linux handlers belong to the installed package's desktop entry (%u), not a
-  // process-start mutation of the user's MIME defaults. Direct argv links still work.
-  if (app.isPackaged && process.platform !== "linux") app.setAsDefaultProtocolClient("meetspace");
   installIpc();
   const window = await ensureMainWindow(
     options.show !== false,

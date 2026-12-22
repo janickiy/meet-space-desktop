@@ -185,6 +185,22 @@ function senderFixture(url = "app://meetspace/") {
   return { window, event: { sender: webContents, senderFrame: mainFrame } };
 }
 
+test("IPC and navigation require a canonical application document, including in development", () => {
+  for (const [origin, dev] of [["app://meetspace", false], ["http://127.0.0.1:5173", true]]) {
+    for (const [route, allowed] of [
+      ["/app?folder=one%20two", true], ["/conferences/test/join", true],
+      ["/app/settings/calendar/google/callback?state=fixture", true],
+      ["/assets/bundle.js", false], ["/native-media/fixture", false],
+      ["/api/", false], ["/missing", false], ["/unused/../app", false],
+      ["/unused/%2e%2e/app", false],
+    ]) {
+      const { event, window } = senderFixture(origin + route);
+      assert.equal(isTrustedSender(event, window, dev), allowed, route);
+      assert.equal(isAllowedNavigation(origin + route, dev), allowed, route);
+    }
+  }
+});
+
 test("IPC trusts only the active window main frame, not a same-origin iframe", () => {
   const { window, event } = senderFixture();
   assert.equal(isTrustedSender(event, window), true);

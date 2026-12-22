@@ -1,7 +1,7 @@
 {
   "name": "go-recorder-meet",
   "private": true,
-  "version": "0.5.8",
+  "version": "0.5.9",
   "type": "module",
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
@@ -26,7 +26,7 @@
     "lucide-react": "1.49.0",
     "react": "19.3.0",
     "react-dom": "19.3.0",
-    "react-router": "8.4.0"
+    "react-router": "8.5.5"
   },
   "devDependencies": {
     "@types/node": "26.6.3",
@@ -35,6 +35,6 @@
     "@vitejs/plugin-react": "6.1.1",
     "prettier": "3.9.9",
     "typescript": "7.0.2",
-    "vite": "8.3.5"
+    "vite": "8.3.8"
   }
 }

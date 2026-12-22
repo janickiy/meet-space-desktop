@@ -3,44 +3,23 @@ import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { isIP } from "node:net";
 import { atomicWrite } from "../session/vault";
+import { installerMessage } from "./installer-message";
 import { analyzePreflight } from "./preflight";
 import { validateTlsCertificate } from "./certificate";
-import { InstallerBundle, InstallFailure, PREVIOUS_PREBUILT_INSTALLER_RELEASE_SHA256, RECOVERY_INSTALLER_RELEASE_SHA256S, assertTicketBinding, canonicalJson, jsonObject, parseInstallerReply, parseInstallStatus, sha256, smtpOptions, validImageRelease, type InstallOptions, type InstallPlan, type InstallTicket, type InstallerAction, type JsonObject } from "./protocol";
+import { InstallerBundle, InstallFailure, PREVIOUS_PREBUILT_INSTALLER_RELEASE_SHA256, RECOVERY_INSTALLER_RELEASE_SHA256S, assertTicketBinding, jsonObject, parseInstallerReply, parseInstallStatus, smtpOptions, validImageRelease, type InstallOptions, type InstallPlan, type InstallTicket, type InstallerAction, type JsonObject } from "./protocol";
 import { Ssh2Transport, validateHostKey, type SshTransport } from "./transport";
 import { destroyCredentials, normalizeDomain, objectInput, ownCredentials, SshError, validateEndpoint, type OwnedCredentials, type SshAction, type SshEndpoint, type SshHostKey, type SshInstallerState } from "./types";
 
 interface ControllerOptions { storageDir: string; bundleRoot: string; transport?: SshTransport; onChange?: (state: SshInstallerState) => void }
 const actions: readonly string[] = ["discover", "acceptHostKey", "preflight", "plan", "apply", "status", "cancel", "resume", "detach", "forget"];
 const pinId = (endpoint: SshEndpoint) => `[${endpoint.host}]:${endpoint.port}`;
+// The signed web runner rejects these during its locked recheck, before
+// initialize_layout. On ambiguous failures (including network loss) keep the ticket.
+const replanBeforeStart = new Set(["PLAN_CHANGED", "PLAN_EXPIRED", "PORT_OCCUPIED", "HTTPS_PORT_UNAVAILABLE",
+  "NGINX_PORT_UNAVAILABLE", "NGINX_DOMAIN_OCCUPIED", "NGINX_SHARED_UNAVAILABLE", "PORT_CHECK_UNAVAILABLE"]);
 function safeError(error: unknown): { code: string; message: string } {
   if (error instanceof SshError) return { code: error.code, message: error.message };
-  if (error instanceof InstallFailure) {
-    const messages: Record<string, string> = {
-      PLAN_EXPIRED: "Срок действия плана истёк. Получите новый план перед установкой.",
-      PLAN_INVALID: "План сервера не прошёл проверку. Установка остановлена.",
-      RELEASE_INVALID: "Подпись пакета установщика не прошла проверку.",
-      TICKET_INVALID: "Задание не соответствует серверу или подтверждённому SSH-ключу.",
-      INVALID_RESPONSE: "Ответ удалённого установщика не прошёл проверку.",
-      RESPONSE_LIMIT: "Ответ удалённого установщика превысил допустимый размер.",
-      PREBUILT_UNAVAILABLE: "Последние готовые Docker-образы для архитектуры сервера недоступны. Повторите попытку позже или выберите сборку из исходного кода.",
-      PREBUILT_INVALID: "Пакет готовых образов не прошёл проверку. Установка остановлена.",
-      PREBUILT_SECURITY: "Готовые образы не соответствуют требованиям безопасности. Установка остановлена.",
-      PREBUILT_DOWNLOAD_FAILED: "Не удалось скачать готовые Docker-образы. Проверьте подключение сервера к GitHub и повторите попытку.",
-      INVALID_IMAGE_MODE: "Выберите готовые Docker-образы или сборку из исходного кода.",
-      EXISTING_INSTALLATION: "На сервере уже есть установка MeetSpace. Выберите её исходный способ установки и проверьте состояние задания.",
-      TLS_CERTIFICATE_INVALID: "Сертификат не прошёл проверку на сервере. Проверьте полную цепочку, домен, срок действия и соответствие приватного ключа.",
-      TLS_CERTIFICATE_REQUIRED: "Добавьте сертификат с полной цепочкой и соответствующий приватный ключ в формате PEM.",
-      CERTIFICATE_INVALID: "Сертификат не прошёл проверку на сервере. Проверьте полную цепочку, доверие, домен, срок действия и соответствие приватного ключа.",
-      CERTIFICATE_REQUIRED: "Добавьте сертификат с полной цепочкой и соответствующий приватный ключ в формате PEM.",
-      CERTIFICATE_DOMAIN: "Сертификат не подходит для указанного домена MeetSpace.",
-      CERTIFICATE_EXPIRED: "Срок действия сертификата истёк или заканчивается меньше чем через час. Выберите действующий сертификат.",
-      CERTIFICATE_KEY_MISMATCH: "Приватный ключ не соответствует выбранному сертификату.",
-      CERTIFICATE_UNTRUSTED: "Сервер не доверяет цепочке сертификата. Добавьте полную цепочку доверенного центра сертификации.",
-      CERTIFICATE_CHANGED: "Выбранный сертификат отличается от подтверждённого плана. Подготовьте новый план установки.",
-      INVALID_TLS: "Настройки сертификата не соответствуют плану. Проверьте выбранный способ HTTPS и подготовьте новый план.",
-    };
-    return { code: error.code, message: messages[error.code] ?? `Удалённый установщик сообщил: ${error.code}.` };
-  }
+  if (error instanceof InstallFailure) return { code: error.code, message: installerMessage(error.code) };
   return { code: "INTERNAL", message: "Не удалось завершить действие SSH-установщика. Подключитесь снова и проверьте состояние задания." };
 }
 function installOptions(raw: unknown, verifiedIpv4: string, certificateSha256?: string): InstallOptions {
@@ -72,6 +51,7 @@ export class SshInstallerController {
   private readonly pins = new Map<string, SshHostKey>();
   private readonly transport: SshTransport;
   private readonly bundle: InstallerBundle;
+  private readonly webBundle: InstallerBundle;
   private recoveryBundle?: InstallerBundle;
   private credentials?: OwnedCredentials;
   private observed?: SshHostKey;
@@ -83,6 +63,7 @@ export class SshInstallerController {
   constructor(private readonly options: ControllerOptions) {
     this.transport = options.transport ?? new Ssh2Transport();
     this.bundle = InstallerBundle.fromDirectory(options.bundleRoot);
+    this.webBundle = InstallerBundle.web(options.bundleRoot);
   }
   state(): SshInstallerState { return structuredClone({ ...this.current, hasCredentials: Boolean(this.credentials) }); }
   private notify(): void { if (!this.disposed) this.options.onChange?.(this.state()); }
@@ -177,7 +158,7 @@ export class SshInstallerController {
           if (!this.ticket) { this.plan = undefined; this.current.plan = undefined; }
           const result = await this.transport.probe(endpoint, this.credentials, pin, domain, this.operation.signal);
           if (generation !== this.generation) return this.state();
-          this.current.preflight = analyzePreflight(domain, result, endpoint.host); this.current.phase = "preflight";
+          this.current.preflight = analyzePreflight(domain, result, endpoint.host, input.tlsMode === "custom" ? "custom" : "letsencrypt"); this.current.phase = "preflight";
         } else if (action === "plan") {
           const requestedOptions = objectInput(input.options);
           const domain = normalizeDomain(requestedOptions.domain);
@@ -190,29 +171,29 @@ export class SshInstallerController {
           this.current.preflight = undefined; this.plan = undefined; this.current.plan = undefined;
           const checked = await this.transport.probe(endpoint, this.credentials, pin, domain, this.operation.signal);
           if (generation !== this.generation) return this.state();
-          const preflight = analyzePreflight(domain, checked, endpoint.host);
+          const preflight = analyzePreflight(domain, checked, endpoint.host, certificate ? "custom" : "letsencrypt");
           this.current.preflight = preflight; this.current.phase = "preflight";
-          if (!preflight.ready || !preflight.publicIpv4) throw new SshError("PREFLIGHT_REQUIRED", "Повторная проверка хоста обнаружила блокирующие замечания. Проверьте публичный SSH-адрес и результаты проверки.");
+          if (!preflight.ready || !preflight.publicIpv4) throw new SshError("PREFLIGHT_REQUIRED", "За время настройки условия на сервере изменились. Проверьте отмеченные пункты и повторите проверку.");
           const options = installOptions(input.options, preflight.publicIpv4, certificate?.certificateSha256);
-          let result: JsonObject, selectedBundle = this.bundle;
+          // Only the signed certificate-choice recipe may receive custom keys.
+          // In ACME mode the signed web recipe chooses the route, not the renderer.
+          const { tlsMode, certificateSha256: _certificate, ...previousOptions } = options;
+          const requestOptions = tlsMode === "custom" ? options : { ...previousOptions, allowSharedNginx: true, allowAlternateHttps: true };
+          let result: JsonObject, selectedBundle = tlsMode === "custom" ? this.bundle : this.webBundle;
           try {
-            result = await this.request("plan", { options }, endpoint, pin);
+            result = await this.request("plan", { options: requestOptions }, endpoint, pin, selectedBundle);
           } catch (error) {
             if (generation !== this.generation) return this.state();
             if (!(error instanceof InstallFailure) || !["PLAN_CHANGED", "EXISTING_INSTALLATION"].includes(error.code)) throw error;
             // Older recipes may identify an existing job, never create a new one.
-            // Image installs can use only the previous image-capable recipe;
-            // custom certificates cannot fall back to an ACME-only recipe.
+            // Never fall back from custom certificates to automatic issuance.
             if (options.tlsMode === "custom") throw error;
-            const { tlsMode: _tls, certificateSha256: _certificate, ...previousOptions } = options;
             const { imageMode: _mode, imageRelease: _release, ...sourceOnlyOptions } = previousOptions;
             let recoveredResult: JsonObject | undefined, lastError: unknown = error;
-            const currentHash = sha256(canonicalJson(this.bundle.manifest));
             const recoveryHashes = options.imageMode === "images" ? [PREVIOUS_PREBUILT_INSTALLER_RELEASE_SHA256] : RECOVERY_INSTALLER_RELEASE_SHA256S;
-            for (const recipeHash of recoveryHashes) {
-              if (recipeHash === currentHash) continue;
+            for (const recipeHash of [undefined, ...recoveryHashes]) {
               if (generation !== this.generation) return this.state();
-              const candidate = InstallerBundle.legacyRecovery(this.options.bundleRoot, recipeHash);
+              const candidate = recipeHash === undefined ? this.bundle : InstallerBundle.legacyRecovery(this.options.bundleRoot, recipeHash);
               try {
                 const candidateResult = await this.request("plan", { options: candidate.manifest.prebuiltPolicy ? previousOptions : sourceOnlyOptions }, endpoint, pin, candidate);
                 if (generation !== this.generation) return this.state();
@@ -239,7 +220,8 @@ export class SshInstallerController {
           if (this.ticket) throw new SshError("PENDING_JOB", "Задание уже сохранено. Проверьте состояние и используйте продолжение вместо повторного запуска.");
           const customTls = this.plan?.options.tlsMode === "custom";
           if (!this.plan || input.confirmedPlanHash !== this.plan.hash || (!customTls && input.acceptAcmeTerms !== true) || (this.plan.installDocker && input.confirmDockerInstall !== true)) throw new SshError("CONFIRMATION", "Подтвердите показанный план, необходимые изменения Docker и условия Let's Encrypt, если выбран автоматический выпуск.");
-          this.bundle.parsePlan(jsonObject(this.plan.json));
+          const applyBundle = customTls ? this.bundle : this.webBundle;
+          applyBundle.parsePlan(jsonObject(this.plan.json));
           if (!customTls && input.tlsCertificate !== undefined) throw new SshError("INPUT", "Для Let's Encrypt не требуется загружать сертификат.");
           const tlsCertificate = customTls ? validateTlsCertificate(input.tlsCertificate, this.plan.options.domain, this.plan.options.certificateSha256) : undefined;
           const smtpPassword = input.smtpPassword ?? "";
@@ -248,10 +230,27 @@ export class SshInstallerController {
             throw new SshError("INPUT", "Введите пароль SMTP для указанного пользователя.");
           if (this.plan.existingJobId) throw new SshError("PENDING_JOB", "На сервере уже есть задание. Проверьте его состояние и используйте продолжение.");
           this.ticket ??= this.createTicket(endpoint, pin);
+          this.recoveryBundle = applyBundle;
           assertTicketBinding(this.ticket, endpoint, pin.fingerprint);
           await this.saveTicket(); this.publishTicket();
           if (generation !== this.generation) return this.state(); // Persist before the remote mutation, so disconnects are recoverable.
-          const result = await this.request("apply", { plan: jsonObject(this.plan.json), jobId: this.ticket.jobId, confirmedPlanHash: this.plan.hash, confirmDockerInstall: input.confirmDockerInstall === true, acceptAcmeTerms: !customTls, ...(tlsCertificate ? { tlsCertificate: { fullchain: tlsCertificate.fullchain, privateKey: tlsCertificate.privateKey } } : {}), ...(this.plan.options.smtp ? { smtpPassword } : {}) }, endpoint, pin);
+          let result: JsonObject;
+          try {
+            result = await this.request("apply", {
+              plan: jsonObject(this.plan.json), jobId: this.ticket.jobId, confirmedPlanHash: this.plan.hash,
+              confirmDockerInstall: input.confirmDockerInstall === true, acceptAcmeTerms: !customTls,
+              ...(tlsCertificate ? { tlsCertificate: { fullchain: tlsCertificate.fullchain, privateKey: tlsCertificate.privateKey } } : {}),
+              ...(this.plan.options.smtp ? { smtpPassword } : {}),
+            }, endpoint, pin, applyBundle);
+          } catch (error) {
+            if (generation === this.generation && !customTls && error instanceof InstallFailure && replanBeforeStart.has(error.code)) {
+              await rm(this.ticketFile, { force: true });
+              if (generation !== this.generation) return this.state();
+              this.ticket = undefined; this.current.ticket = undefined; this.recoveryBundle = undefined;
+              this.plan = undefined; this.current.plan = undefined;
+            }
+            throw error;
+          }
           if (generation !== this.generation) return this.state();
           this.publishStatus(result);
         } else {
@@ -283,8 +282,8 @@ export class SshInstallerController {
     if (!pin || !this.current.identity?.trusted || pin.fingerprint !== this.current.identity.fingerprint) throw new SshError("UNTRUSTED_HOST", "Сначала проверьте и подтвердите SSH-ключ сервера.");
     return pin;
   }
-  private async request(action: InstallerAction, data: JsonObject, endpoint: SshEndpoint, pin: SshHostKey, readOnlyPlanBundle?: InstallerBundle): Promise<JsonObject> {
-    const bundle = action === "plan" && readOnlyPlanBundle ? readOnlyPlanBundle : ["status", "cancel", "resume"].includes(action) ? this.recoveryBundle ?? this.bundle : this.bundle;
+  private async request(action: InstallerAction, data: JsonObject, endpoint: SshEndpoint, pin: SshHostKey, bundle = this.recoveryBundle): Promise<JsonObject> {
+    if (!bundle) throw new InstallFailure("TICKET_INVALID");
     const payload = bundle.payload(action, data);
     try { return parseInstallerReply(await this.transport.installer(endpoint, this.credentials!, pin, payload, this.operation!.signal, action === "plan" ? 180_000 : 60_000)); }
     finally { payload.fill(0); }
@@ -297,6 +296,12 @@ export class SshInstallerController {
     await atomicWrite(this.ticketFile, JSON.stringify({ schema: 1, endpoint: ticket.endpoint, hostFingerprint: ticket.hostFingerprint, jobId: ticket.jobId, planHash: ticket.planHash, plan: jsonObject(ticket.plan.json) }));
   }
   private publishPlan(): void { if (this.plan) { const { json: _json, ...publicPlan } = this.plan; this.current.plan = publicPlan; } }
-  private publishTicket(): void { if (this.ticket) this.current.ticket = { jobId: this.ticket.jobId, domain: this.ticket.plan.options.domain, ...this.ticket.endpoint, planHash: this.ticket.planHash }; }
-  private publishStatus(value: JsonObject): void { this.current.status = parseInstallStatus(value, this.ticket!); if (this.current.status.terminal) this.clearCredentials(); this.current.phase = this.current.status.state === "completed" ? "completed" : "running"; }
+  private publishTicket(): void { if (this.ticket) this.current.ticket = { jobId: this.ticket.jobId, domain: this.ticket.plan.options.domain, publicOrigin: this.ticket.plan.publicOrigin, ...this.ticket.endpoint, planHash: this.ticket.planHash }; }
+  private publishStatus(value: JsonObject): void {
+    const status = parseInstallStatus(value, this.ticket!);
+    if (status.errorCode) status.errorMessage = installerMessage(status.errorCode);
+    this.current.status = status;
+    if (status.terminal) this.clearCredentials();
+    this.current.phase = status.state === "completed" ? "completed" : "running";
+  }
 }

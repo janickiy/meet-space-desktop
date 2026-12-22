@@ -2,7 +2,13 @@ import { Switch } from "./ui";
 import { subscribeCaptureRelease } from "../platform/captureLifecycle";
 import { isDesktopBuild } from "../platform/build";
 import { useDesktopRuntime } from "../platform/runtime";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Mic, Play, Square, Video, VideoOff, Volume2 } from "lucide-react";
 import { UserAvatar } from "./UserAvatar";
 import { useAuth } from "../auth";
@@ -18,6 +24,7 @@ import type { DevicePreferences } from "../prejoinDevices";
 import { playDeviceTone } from "../deviceSound";
 import {
   captureWithDeviceFallback,
+  createInputMeter,
   inputTrackConstraints,
 } from "../mediaDevices";
 import "./device-settings.css";
@@ -30,18 +37,23 @@ function useSettings() {
   );
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [deviceError, setDeviceError] = useState("");
-  const mounted = useRef(false);
+  const revision = useRef(0);
+  const preferencesRef = useRef(preferences);
+  useLayoutEffect(() => {
+    preferencesRef.current = preferences;
+  }, [preferences]);
   const available = !!navigator.mediaDevices?.getUserMedia;
   const outputSupported = "setSinkId" in HTMLMediaElement.prototype;
   const refresh = useCallback(async () => {
+    const expected = ++revision.current;
     try {
       const found = await navigator.mediaDevices?.enumerateDevices();
-      if (mounted.current && found) {
+      if (revision.current === expected && found) {
         setDevices(found);
         setDeviceError("");
       }
     } catch {
-      if (mounted.current)
+      if (revision.current === expected)
         setDeviceError(
           isDesktopBuild
             ? "Не удалось получить список устройств. Проверьте их подключение и разрешения системы для MeetSpace."
@@ -54,16 +66,16 @@ function useSettings() {
     return subscribeDevicePreferences(userId, setPreferences);
   }, [userId]);
   useEffect(() => {
-    mounted.current = true;
     void refresh();
     navigator.mediaDevices?.addEventListener?.("devicechange", refresh);
     return () => {
-      mounted.current = false;
+      revision.current++;
       navigator.mediaDevices?.removeEventListener?.("devicechange", refresh);
     };
   }, [refresh]);
   function update(patch: Partial<DevicePreferences>) {
-    const next = { ...preferences, ...patch };
+    const next = { ...preferencesRef.current, ...patch };
+    preferencesRef.current = next;
     setPreferences(next);
     saveDevicePreferences(userId, next);
   }
@@ -90,8 +102,12 @@ function usePreview(
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
+  const released = useRef(false);
   const [loading, setLoading] = useState(false);
   useEffect(() => {
+    // An inventory or preference update must not restart a suspended preview.
+    if (!enabled) released.current = false;
+    if (released.current) return;
     let active = true;
     let owned: MediaStream | null = null;
     setStream(null);
@@ -111,6 +127,7 @@ function usePreview(
       });
     };
     const unsubscribeRelease = subscribeCaptureRelease(() => {
+      released.current = enabled;
       release();
       setStream(null);
       setLoading(false);
@@ -160,7 +177,10 @@ function usePreview(
     stream,
     error,
     loading,
-    retry: () => setRetry((value) => value + 1),
+    retry: () => {
+      released.current = false;
+      setRetry((value) => value + 1);
+    },
   };
 }
 
@@ -178,14 +198,11 @@ function LevelMeter({
   const [level, setLevel] = useState(0);
   useEffect(() => {
     setLevel(0);
-    if (!stream || typeof AudioContext === "undefined") return;
-    const context = new AudioContext();
-    const source = context.createMediaStreamSource(stream);
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 256;
-    source.connect(analyser);
+    if (!stream) return;
+    const meter = createInputMeter(stream, 256);
+    if (!meter) return;
+    const { analyser } = meter;
     const data = new Uint8Array(analyser.fftSize);
-    void context.resume().catch(() => {});
     const timer = window.setInterval(() => {
       analyser.getByteTimeDomainData(data);
       const rms = Math.sqrt(
@@ -195,10 +212,8 @@ function LevelMeter({
       setLevel(Math.min(12, Math.ceil((rms * 60 * volume) / 100)));
     }, 80);
     return () => {
-      clearInterval(timer);
-      source.disconnect();
-      analyser.disconnect();
-      void context.close().catch(() => {});
+      window.clearInterval(timer);
+      meter.dispose();
     };
   }, [stream, volume]);
   return (
@@ -410,6 +425,17 @@ export function DeviceSettings({
   const canChooseOutput = !!(
     navigator.mediaDevices as MediaDevices & { selectAudioOutput?: unknown }
   )?.selectAudioOutput;
+  const pickerRevision = useRef(0);
+  useLayoutEffect(() => {
+    return () => {
+      pickerRevision.current++;
+    };
+  }, [
+    section,
+    user?.id,
+    preferences.audioOutputId,
+    preferences.notificationOutputId,
+  ]);
   async function chooseOutput(field: "audioOutputId" | "notificationOutputId") {
     const media = navigator.mediaDevices as MediaDevices & {
       selectAudioOutput?: (options?: {
@@ -417,10 +443,12 @@ export function DeviceSettings({
       }) => Promise<MediaDeviceInfo>;
     };
     if (!media.selectAudioOutput) return;
+    const expected = ++pickerRevision.current;
     try {
       const chosen = await media.selectAudioOutput({
         deviceId: preferences[field],
       });
+      if (pickerRevision.current !== expected) return;
       update({ [field]: chosen.deviceId });
       await settings.refresh();
     } catch {

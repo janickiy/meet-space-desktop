@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
 import { release } from "node:os";
 import path from "node:path";
-import type { NativeTransport } from "./network/transport";
+import { firstHeader, type NativeTransport } from "./network/transport";
 import { isSupportedWindows } from "./security";
 import { compareUpdateVersions, parseUpdateTrust, updateFeedUrl, updateInstallerUrl, validUpdateVersion, verifyUpdateManifest, type UpdateArchitecture, type UpdatePayload, type UpdateTrust } from "./updates-policy";
 import { launchWindowsInstaller, verifyWindowsSignature } from "./updates-signature";
@@ -38,7 +38,6 @@ const code = (error: unknown) => {
   const value = error instanceof Error ? error.message : "";
   return /^(update_(configuration_invalid|signature_invalid|manifest_invalid|manifest_expired|manifest_signature_invalid|architecture_invalid|version_invalid|rollback_denied|integrity_invalid|changed|install_failed|disk_error|cancelled|busy)|tls_error|dns_error|network_timeout|network_unavailable|redirect_not_allowed)$/.test(value) ? value : "update_unavailable";
 };
-const head = (headers: Record<string, string | string[]>, key: string) => { const value = headers[key]; return Array.isArray(value) ? value[0] ?? "" : value ?? ""; };
 const same = (a: UpdatePayload, b: UpdatePayload) => a.version === b.version && a.arch === b.arch && a.installer.file === b.installer.file && a.installer.size === b.installer.size && a.installer.sha512 === b.installer.sha512;
 
 /** Signed release authority is fixed at build time and completely separate from backend profiles. */
@@ -136,7 +135,7 @@ export class NativeUpdates {
     const response = await this.options.transport.request({ url: updateFeedUrl(this.trust!, this.options.arch as UpdateArchitecture), method: "GET",
       headers: { Accept: "application/json" }, signal: operation.controller.signal, maxResponseBytes: 65536 });
     this.assert(operation);
-    if (response.status !== 200 || !/^application\/json(?:\s*;|$)/i.test(head(response.headers, "content-type"))) throw new Error("update_manifest_invalid");
+    if (response.status !== 200 || !/^application\/json(?:\s*;|$)/i.test(firstHeader(response.headers, "content-type"))) throw new Error("update_manifest_invalid");
     const payload = verifyUpdateManifest(response.body, this.trust!, this.options.arch as UpdateArchitecture, this.options.currentVersion);
     if (compareUpdateVersions(payload.version, this.highestVersion) < 0) throw new Error("update_rollback_denied");
     this.highestVersion = payload.version; return payload;
@@ -174,7 +173,7 @@ export class NativeUpdates {
           signal: operation.controller.signal, maxResponseBytes: fresh.installer.size,
           onHeaders: (status, headers) => {
             this.assert(operation);
-            const length = head(headers, "content-length"), encoding = head(headers, "content-encoding");
+            const length = firstHeader(headers, "content-length"), encoding = firstHeader(headers, "content-encoding");
             if (status !== 200 || (encoding && encoding !== "identity") || !/^\d+$/.test(length) || Number(length) !== fresh.installer.size) rejectDownload("update_integrity_invalid");
           },
           onChunk: async bytes => {
@@ -223,7 +222,13 @@ export class NativeUpdates {
       // Crossing this boundary commits the explicit user action. Cancelling or
       // checking again cannot remove the executable while Windows is starting it.
       this.set("installing", { availableVersion: fresh.version });
-      await (this.options.launchInstaller ?? launchWindowsInstaller)(prepared.filename);
+      try {
+        await (this.options.launchInstaller ?? launchWindowsInstaller)(prepared.filename);
+      } catch {
+        await this.clearFiles();
+        this.candidate = undefined;
+        throw new Error("update_install_failed");
+      }
       this.ownedFiles.delete(prepared.filename); // The launched process owns its lifetime; next startup cleans it.
       try { this.options.onInstallerLaunched?.(); } catch { /* Installer has already started. */ }
       return this.state();

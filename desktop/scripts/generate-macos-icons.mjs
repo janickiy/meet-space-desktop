@@ -19,6 +19,14 @@ const sourceHash = createHash("sha256").update(source).digest("hex");
 const original = JSON.parse(await readFile(path.join(desktop, "resources/icon-source.json"), "utf8"));
 // Reuse only the approved brand resource, with no raster enlargement.
 if (sourceHash !== original.sourceSHA256) throw new Error("Brand source changed; review icon-source.json before regenerating");
+const { width, height } = await sharp(source).metadata();
+if (!width || width !== height) throw new Error("Expected a square SVG icon");
+// Use the logo alone so the system can tint the menu bar template.
+const marks = source.toString().match(/<g id="mark-blue">[\s\S]*?<\/g>/g);
+if (marks?.length !== 1) throw new Error("Expected one approved blue brand mark");
+const silhouette = marks[0].replaceAll(/fill="url\(#[\w-]+\)"/g, 'fill="#000"');
+if (!silhouette.includes('fill="#000"') || silhouette.includes("url(")) throw new Error("Unexpected brand mark fills");
+const tray = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="-18 -13 236 236">${silhouette}</svg>\n`;
 const output = path.join(desktop, "resources/macos");
 await mkdir(output, { recursive: true });
 const temporary = await mkdtemp(path.join(os.tmpdir(), "meetspace-macos-icons-"));
@@ -28,15 +36,12 @@ try {
   for (const logical of [16, 32, 128, 256, 512]) {
     for (const scale of [1, 2]) {
       const pixels = logical * scale;
-      await sharp(source, { density: Math.max(72, pixels / 512 * 72) }).resize(pixels, pixels)
+      await sharp(source, { density: Math.max(72, Math.ceil(pixels / width * 72)) }).resize(pixels, pixels)
         .png().toFile(path.join(iconset, `icon_${logical}x${logical}${scale === 2 ? "@2x" : ""}.png`));
     }
   }
   const result = spawnSync("/usr/bin/iconutil", ["-c", "icns", iconset, "-o", path.join(output, "icon.icns")], { stdio: "inherit" });
   if (result.error || result.status !== 0) throw new Error("Cannot generate macOS ICNS");
-  const marks = source.toString().match(/<g id="mark-white">[\s\S]*?<\/g>/g);
-  if (marks?.length !== 1) throw new Error("Expected one approved monochrome brand mark");
-  const tray = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="-18 -13 236 236">${marks[0].replaceAll('fill="#FFF"', 'fill="#000"')}</svg>\n`;
   await writeFile(path.join(output, "TrayTemplate.svg"), tray);
   for (const scale of [1, 2]) await sharp(Buffer.from(tray), { density: 72 * scale })
     .resize(18 * scale, 18 * scale).png().toFile(path.join(output, `TrayTemplate${scale === 2 ? "@2x" : ""}.png`));
@@ -47,7 +52,7 @@ try {
     source: "../icon.svg", sourceSha256: sourceHash,
     generator: "scripts/generate-macos-icons.mjs", sharpVersion: sharp.versions.sharp,
     applicationIcon: "Original approved app mark, rendered at each 1x/2x size from SVG",
-    trayIcon: "Approved mark-white silhouette, black on transparency; 18px/36px template pair",
+    trayIcon: "Approved mark-blue silhouette in black on transparency at 18px and 36px",
     files,
   }, null, 2) + "\n");
 } finally { await rm(temporary, { recursive: true, force: true }); }

@@ -14,4 +14,5 @@ export const PRODUCT_TAGLINE =
 export const PRODUCT_DESCRIPTION = `${PRODUCT_NAME} — единое пространство для встреч и общения.`;
 
 /** Версия предоставленного набора SVG обновляет адреса изображений и сбрасывает старый кэш. */
-export const BRAND_ASSET_VERSION = "20261016-1";
+export const BRAND_ASSET_VERSION = "d12a96640c99";
+export const DESKTOP_BRAND_MARK = `/branding/desktop-brand-mark.svg?v=${BRAND_ASSET_VERSION}`;

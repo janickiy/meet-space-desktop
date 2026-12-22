@@ -27,6 +27,8 @@ const { createProductFixture, DIRECT, GROUP, FOLDER, RECORDING, FILE, ATTACHMENT
       createSocket: (url, protocols, options) => new WebSocket(url, protocols, { ...options, ca: cert.ca, rejectUnauthorized: true }),
     } });
     assert.ok(window);
+    // Start in the full desktop layout, independent of the test display.
+    window.setContentSize(1280, 900);
     const replace = (channel, handler) => { ipcMain.removeHandler(channel); ipcMain.handle(channel, async (event, value) => {
       assert.equal(event.sender, window.webContents); assert.equal(event.senderFrame, window.webContents.mainFrame);
       return { ok: true, value: await handler(value) };
@@ -371,7 +373,7 @@ const { createProductFixture, DIRECT, GROUP, FOLDER, RECORDING, FILE, ATTACHMENT
     checks.push("offline server failure stays an error with editable server settings instead of invented empty/offline meetings");
     assert.deepEqual(await execute("window.__productErrors"), []);
     const report = { ok: true, checks, platform: process.platform, arch: process.arch,
-      nativeDialogsAndPlayback: "IPC completion seam; tested separately by native asset integration", windowsRuntimeTested: false };
+      nativeDialogsAndPlayback: "IPC completion seam; tested separately by native asset integration", windowsRuntimeTested: process.platform === "win32" };
     await fs.writeFile(path.join(screenshotDirectory, "stage06-product-ui.json"), JSON.stringify(report, null, 2) + "\n");
     console.log(JSON.stringify(report, null, 2));
     clearTimeout(watchdog); if (!window.isDestroyed()) window.destroy(); await fixture.close(); await cert.close(); app.exit(0);

@@ -5,6 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, wr
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import { sourceInputs } from "./ci/source-inputs.mjs";
+import { signTestApp, verifyTestApp } from "./macos-test-signing.mjs";
 import { MACOS_TEST_IDENTITY, inspectMachO, macTestEnvironment, parseMacArguments, validateMacPlist, validateMacTarget } from "./macos-package-policy.mjs";
 
 const desktop = fileURLToPath(new URL("..", import.meta.url));
@@ -24,6 +25,7 @@ export async function verifyMacApp(app, arch, pkg, provenance) {
   const result = spawnSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", path.join(app, "Contents/Info.plist")], { encoding: "utf8" });
   if (result.error || result.status !== 0) throw new Error("Cannot read packaged macOS Info.plist");
   validateMacPlist(JSON.parse(result.stdout), pkg.version, { release: provenance.releaseMode === "release" });
+  if (provenance.releaseMode === "test") verifyTestApp(app);
   const binaries = ["Contents/MacOS/MeetSpace", "Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework"];
   const frameworks = path.join(app, "Contents/Frameworks");
   for (const entry of await readdir(frameworks)) {
@@ -108,13 +110,14 @@ export async function packageMacApp(arch, { releaseConfigPath } = {}) {
     run([require.resolve("electron-builder/out/cli/cli.js"), "--config", releaseConfigPath ? "electron-builder.macos.release.config.cjs" : "electron-builder.macos.config.cjs",
       "--mac", "dir", `--${args.arch}`, "--publish", "never"]);
     const app = path.join(output, args.arch === "arm64" ? "mac-arm64" : "mac", "MeetSpace.app");
+    if (!releaseConfigPath) await signTestApp(app, provenance);
     const verification = await verifyMacApp(app, args.arch, pkg, provenance);
     if (provenance.sourceTreeSha256 !== (await sourceInputs(repository)).sourceTreeSha256)
       throw new Error("Sources changed during macOS packaging; rebuild before testing");
     const receipt = {
       schemaVersion: 1, stage: releaseConfigPath ? "06" : "02", version: pkg.version, arch: args.arch, crossBuilt: target.crossBuilt,
       app, appId: provenance.appId, minimumSystemVersion: "15.0", sourceTreeSha256: provenance.sourceTreeSha256,
-      ...verification, signing: releaseConfigPath ? "candidate-requires-verification" : "disabled", notarization: "not-performed", runtimeTest: "not-performed",
+      ...verification, signing: releaseConfigPath ? "candidate-requires-verification" : "ad-hoc", notarization: "not-performed", runtimeTest: "not-performed",
       distributionReady: false,
     };
     await writeFile(path.join(output, "macos-unpacked-verification.json"), JSON.stringify(receipt, null, 2) + "\n", { flag: "wx", mode: 0o600 });

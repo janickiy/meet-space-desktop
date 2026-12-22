@@ -5,7 +5,6 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs/promises');
 const path=require('node:path');
-const os=require('node:os');
 const {execFileSync}=require('node:child_process');
 const {X509Certificate}=require('node:crypto');
 const {app,session,net,protocol,BrowserWindow}=require('electron');
@@ -18,9 +17,12 @@ app.on('window-all-closed',()=>{}); // Cleanup completes before the explicit tes
 const watchdog=setTimeout(()=>{console.error(JSON.stringify({result:'FAIL',stage:'watchdog'}));app.exit(1);},90000);
 let stage='initialize';
 (async()=>{
-  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'meetspace-assets-electron-'));
-  await fs.mkdir(path.join(directory,'user-data'));
-  app.setPath('userData',path.join(directory,'user-data'));
+  const profile=app.commandLine.getSwitchValue('user-data-dir');
+  const directory=path.dirname(profile);
+  assert.ok(path.isAbsolute(profile) && path.basename(profile)==='user-data' &&
+    /^meetspace-assets-electron-[a-zA-Z0-9]{6}$/.test(path.basename(directory)),'run with npm run test:assets');
+  app.setPath('userData',profile);
+  app.setPath('sessionData',profile);
   let certificates,fixture,wrong,assets,window;
   const report={result:'PASS',platform:process.platform,electron:process.versions.electron,syntheticOnly:true,productionRequests:0};
   try{
@@ -81,7 +83,6 @@ let stage='initialize';
     report.storageCredentialIsolation=true;
   }finally{
     window?.destroy();await assets?.dispose();await fixture?.close();await wrong?.close();await certificates?.close();
-    await fs.rm(directory,{recursive:true,force:true});
   }
   clearTimeout(watchdog);console.log(JSON.stringify(report));app.exit(0);
 })().catch(()=>{clearTimeout(watchdog);console.error(JSON.stringify({result:'FAIL',stage}));app.exit(1);});

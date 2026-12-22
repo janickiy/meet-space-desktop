@@ -877,9 +877,6 @@
   }
 }
 @media (max-width: 900px) {
-  .conference-stage {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .conference-stage-rail {
     position: fixed;
     z-index: var(--z-drawer, 60);

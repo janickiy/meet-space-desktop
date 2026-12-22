@@ -1,3 +1,4 @@
+desktop/resources/server-installer/** -text
 desktop/artifacts/**/*.exe filter=lfs diff=lfs merge=lfs -text
 desktop/artifacts/**/*.deb filter=lfs diff=lfs merge=lfs -text
 desktop/artifacts/**/*.rpm filter=lfs diff=lfs merge=lfs -text
@@ -7,3 +8,5 @@ source/**/*.deb filter=lfs diff=lfs merge=lfs -text
 source/**/*.rpm filter=lfs diff=lfs merge=lfs -text
 source/**/*.AppImage filter=lfs diff=lfs merge=lfs -text
 source/**/*.dmg filter=lfs diff=lfs merge=lfs -text
+desktop/resources/**/*.svg text eol=lf
+frontend/public/**/*.svg text eol=lf
